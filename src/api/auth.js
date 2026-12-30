@@ -122,8 +122,8 @@ export async function registerAuthRoutes(fastify) {
   // POST /api/v1/auth/forgot-password
   fastify.post('/api/v1/auth/forgot-password', async (request, reply) => {
     try {
-      const { email } = request.body;
-      if (!email) return reply.code(400).send({ error: 'invalid_request', message: 'Email is required' });
+      const { email } = request.body || {};
+      if (typeof email !== 'string' || !email) return reply.code(400).send({ error: 'invalid_request', message: 'Email is required' });
 
       // Always return 200 to avoid leaking whether an email exists
       const user = await UserModel.findByEmail(email);
@@ -149,12 +149,14 @@ export async function registerAuthRoutes(fastify) {
   // POST /api/v1/auth/reset-password
   fastify.post('/api/v1/auth/reset-password', async (request, reply) => {
     try {
-      const { token, new_password } = request.body;
-      if (!token || !new_password) {
+      const { token, new_password } = request.body || {};
+      // Reject non-strings: an object such as {"$ne": null} would otherwise be
+      // passed into the Mongo query and match any user with a pending reset.
+      if (typeof token !== 'string' || typeof new_password !== 'string' || !token || !new_password) {
         return reply.code(400).send({ error: 'invalid_request', message: 'Token and new password are required' });
       }
 
-      const user = await UserModel.findByResetToken(token);
+      const user = /^[0-9a-f]{64}$/.test(token) ? await UserModel.findByResetToken(token) : null;
       if (!user) return reply.code(400).send({ error: 'invalid_token', message: 'Invalid or already used reset link.' });
 
       if (user.reset_token_expires < new Date()) {

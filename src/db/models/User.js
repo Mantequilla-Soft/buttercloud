@@ -34,14 +34,17 @@ export class UserModel {
   }
 
   static async findByEmail(email) {
+    if (typeof email !== 'string') return null;
     return users().findOne({ email: email.toLowerCase(), deleted_at: null });
   }
 
   static async findByVerificationToken(token) {
+    if (typeof token !== 'string') return null;
     return users().findOne({ verification_token: token, deleted_at: null });
   }
 
   static async findByResetToken(token) {
+    if (typeof token !== 'string') return null;
     return users().findOne({ reset_token: token, deleted_at: null });
   }
 
