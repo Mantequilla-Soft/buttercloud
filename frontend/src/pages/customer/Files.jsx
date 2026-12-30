@@ -1,17 +1,31 @@
 import { useState, useEffect, useRef } from 'react';
 import Layout from '../../components/Layout';
 import Sidebar from '../../components/Sidebar';
-import TopBar from '../../components/TopBar';
+import { NavToggle, NavBackdrop } from '../../components/MobileNav';
 import { useAuth } from '../../hooks/useAuth';
 import { listFiles, uploadFile, downloadFile, deleteFile } from '../../api/files';
 import { formatBytes, getFileType } from '../../utils/format';
+import { getSharedFiles, removeSharedFiles } from '../../utils/sharedFiles';
 import { I } from '../../components/Icons';
+import { useModalFocus, MOBILE_QUERY } from '../../hooks/useModalFocus';
 
 // ─── Detail Rail ────────────────────────────────────────────────────────────
+
+// A tap opens a folder; a mouse click only selects it (double-click opens). Decided per
+// event from the pointer that made it, since touchscreen laptops can have both.
+const isTouchClick = e => {
+  const type = e.nativeEvent?.pointerType;
+  if (type) return type !== 'mouse';
+  return window.matchMedia?.('(hover: none)').matches; // browsers whose click isn't a PointerEvent
+};
 
 const PREVIEW_SIZE_LIMIT = 50 * 1024 * 1024; // auto-fetch up to 50 MB
 
 function DetailRail({ file, onClose, onDelete, token }) {
+  const railRef = useRef(null);
+  // Full-screen on phones, so it behaves as a modal dialog there.
+  const [isSheet] = useState(() => window.matchMedia?.(MOBILE_QUERY).matches ?? false);
+  useModalFocus(() => railRef.current, isSheet, onClose);
   const fileType = file ? getFileType(file.name) : null;
   const isImage = fileType === 'img';
   const isVideo = fileType === 'video';
@@ -100,10 +114,17 @@ function DetailRail({ file, onClose, onDelete, token }) {
   }
 
   return (
-    <div className="rail">
+    <div
+      className="rail"
+      ref={railRef}
+      tabIndex={-1}
+      role={isSheet ? 'dialog' : 'complementary'}
+      aria-modal={isSheet || undefined}
+      aria-label={file ? `Details for ${file.name}` : 'Details'}
+    >
       <div className="rail-hd">
         <span className="title">Details</span>
-        <button className="icon-btn" onClick={onClose} style={{ border: 'none', cursor: 'pointer' }}>
+        <button className="icon-btn" onClick={onClose} aria-label="Close details" style={{ border: 'none', cursor: 'pointer' }}>
           {I.chevR({ size: 16 })}
         </button>
       </div>
@@ -166,6 +187,7 @@ function NewFolderModal({ prefix, onConfirm, onCancel }) {
       display: 'grid', placeItems: 'center', zIndex: 200,
     }}>
       <form
+        className="modal-card"
         onSubmit={handleSubmit}
         style={{
           background: 'var(--bg-2)', border: '1px solid var(--line-soft)',
@@ -197,7 +219,7 @@ function NewFolderModal({ prefix, onConfirm, onCancel }) {
 // ─── Main Files Page ─────────────────────────────────────────────────────────
 
 export default function Files() {
-  const { token } = useAuth();
+  const { token, user } = useAuth();
   const [files, setFiles] = useState([]);
   const [folders, setFolders] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -213,9 +235,27 @@ export default function Files() {
   const [selectedFile, setSelectedFile] = useState(null);
   const [noBucket, setNoBucket] = useState(false);
   const [showNewFolder, setShowNewFolder] = useState(false);
+  const [sharedFiles, setSharedFiles] = useState([]); // [{ key, file }]
+  const uploadedShares = useRef(new Set()); // keys uploaded but not yet removed from the inbox
+  const [shareFailed, setShareFailed] = useState(
+    () => new URLSearchParams(window.location.search).get('shared') === 'failed'
+  );
   const fileInputRef = useRef();
 
   useEffect(() => { prefixRef.current = prefix; }, [prefix]); // declared before the load effect so it runs first
+
+  // Files shared into the installed app from another app (see public/sw.js)
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).has('shared')) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  }, []);
+
+  useEffect(() => {
+    let current = true;
+    getSharedFiles(user?.id).then(found => { if (current) setSharedFiles(found); });
+    return () => { current = false; };
+  }, [user?.id]);
 
   useEffect(() => {
     if (!token) return;
@@ -272,6 +312,46 @@ export default function Files() {
     const picked = Array.from(e.target.files || []);
     if (!picked.length) return;
     e.target.value = '';
+    await uploadFiles(picked);
+  }
+
+  async function uploadShared() {
+    // Each file leaves the inbox as soon as it's uploaded, so retrying after a
+    // failure sends only the ones that are left.
+    await uploadFiles(sharedFiles.map(s => s.file), async i => {
+      const { key } = sharedFiles[i];
+      uploadedShares.current.add(key);
+      setSharedFiles(list => list.filter(s => s.key !== key));
+      await forgetUploadedShares();
+    });
+    await forgetUploadedShares();
+    const waiting = await getSharedFiles(user?.id); // includes anything shared meanwhile
+    setSharedFiles(waiting.filter(s => !uploadedShares.current.has(s.key)));
+  }
+
+  // A failure here isn't an upload failure: the key stays in uploadedShares, which
+  // keeps the file from being offered again, and removal is retried next time.
+  async function forgetUploadedShares() {
+    const keys = [...uploadedShares.current];
+    if (!keys.length) return;
+    try {
+      await removeSharedFiles(keys);
+      keys.forEach(k => uploadedShares.current.delete(k));
+    } catch (err) {
+      console.warn('Could not remove uploaded files from the share inbox:', err);
+    }
+  }
+
+  async function discardShared() {
+    try {
+      await removeSharedFiles(sharedFiles.map(s => s.key));
+      setSharedFiles([]);
+    } catch {
+      setError('Could not discard the shared files. Please try again.');
+    }
+  }
+
+  async function uploadFiles(picked, onUploaded) {
     setUploading(true);
     setError('');
     try {
@@ -281,6 +361,7 @@ export default function Files() {
         await uploadFile(token, file, prefix, percent => {
           setUploadProgress(p => (p ? { ...p, percent } : p));
         });
+        await onUploaded?.(i);
       }
       await loadFiles();
     } catch (err) {
@@ -362,9 +443,11 @@ export default function Files() {
   return (
     <div className={`app${showRail ? '' : ' rail-closed'}`}>
       <Sidebar />
+      <NavBackdrop />
 
       {/* Top bar with breadcrumbs + actions */}
       <header className="topbar">
+        <NavToggle />
         <div className="crumbs">
           <span className="crumb">Files</span>
           {breadcrumbs.map((crumb, i) => (
@@ -376,10 +459,10 @@ export default function Files() {
         </div>
         <div className="topbar-actions">
           <button className="btn" onClick={() => setShowNewFolder(true)}>
-            {I.plus({ size: 14 })} New folder
+            {I.plus({ size: 14 })} <span className="btn-label">New folder</span>
           </button>
           <button className="btn primary" onClick={() => fileInputRef.current?.click()} disabled={uploading}>
-            {I.upload({ size: 14 })} {uploading ? 'Uploading…' : 'Upload'}
+            {I.upload({ size: 14 })} <span className="btn-label">{uploading ? 'Uploading…' : 'Upload'}</span>
           </button>
           <input ref={fileInputRef} type="file" multiple onChange={handleUpload} style={{ display: 'none' }} />
         </div>
@@ -393,6 +476,37 @@ export default function Files() {
             {loadFailed && (
               <button className="btn" onClick={loadFiles} disabled={loading} style={{ marginLeft: '12px' }}>Retry</button>
             )}
+          </div>
+        )}
+
+        {shareFailed && (
+          <div className="share-banner" role="alert">
+            <div className="share-banner-text">
+              The files you shared couldn't be saved on this device, so nothing was added. Free up some space and share them again, or use Upload.
+            </div>
+            <button className="btn ghost" onClick={() => setShareFailed(false)}>Dismiss</button>
+          </div>
+        )}
+
+        {sharedFiles.length > 0 && !uploading && (
+          <div className="share-banner">
+            <div className="share-banner-text">
+              <div style={{ fontWeight: 500, color: 'var(--fg)' }}>
+                {sharedFiles.length === 1 ? '1 file' : `${sharedFiles.length} files`} shared to Butter Cloud
+                <span className="mono" style={{ color: 'var(--fg-2)', fontWeight: 400, marginLeft: '8px', fontSize: '12px' }}>
+                  {formatBytes(sharedFiles.reduce((n, s) => n + s.file.size, 0))}
+                </span>
+              </div>
+              <div className="share-banner-names">
+                {sharedFiles.map(s => s.file.name).join(', ')}
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+              <button className="btn ghost" onClick={discardShared}>Discard</button>
+              <button className="btn primary" onClick={uploadShared}>
+                {I.upload({ size: 14 })} Upload to /{prefix}
+              </button>
+            </div>
           </div>
         )}
 
@@ -442,7 +556,7 @@ export default function Files() {
 
             {/* Folders */}
             {folders.map(folder => (
-              <div key={folder.key} className="row no-cost" onDoubleClick={() => navigateInto(folder.key)} style={{ cursor: 'default' }}>
+              <div key={folder.key} className="row no-cost" onDoubleClick={() => navigateInto(folder.key)} onClick={e => { if (isTouchClick(e)) navigateInto(folder.key); }} style={{ cursor: 'default' }}>
                 <span className="cb" />
                 <div className="ico folder">{I.folder({ size: 13 })}</div>
                 <div className="fname"><span className="name">{folder.name}</span></div>

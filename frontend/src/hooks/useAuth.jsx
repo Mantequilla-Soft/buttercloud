@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, useEffect } from 'react';
+import { setShareOwner } from '../utils/sharedFiles';
 
 const AuthContext = createContext();
 
@@ -14,6 +15,11 @@ export function AuthProvider({ children }) {
       setLoading(false);
     }
   }, [token]);
+
+  // Files shared into the app are kept for the account signed in at the time.
+  useEffect(() => {
+    if (user?.id) setShareOwner(user.id);
+  }, [user?.id]);
 
   async function fetchUser() {
     try {
@@ -84,6 +90,7 @@ export function AuthProvider({ children }) {
 
   function logout() {
     localStorage.removeItem('token');
+    setShareOwner(null);
     setToken(null);
     setUser(null);
   }

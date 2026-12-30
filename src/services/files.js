@@ -115,6 +115,60 @@ export async function uploadFile(bucketName, key, data, contentType) {
   return { key, size: Buffer.isBuffer(data) ? data.length : undefined };
 }
 
+// ─── Chunked uploads ──────────────────────────────────────────────────────────
+// The dashboard uploads large files part by part (see the /api/v1/files/multipart
+// routes) because Cloudflare in front of the API rejects any single request body
+// over 100 MB. These wrap the minio SDK's multipart calls. Note the SDK is
+// inconsistent about escaping: listParts/completeMultipartUpload escape the
+// uploadId themselves, uploadPart/abortMultipartUpload drop it into the query
+// string raw — so those two get it pre-escaped here.
+
+export async function startMultipartUpload(bucketName, key, contentType) {
+  const { client } = await getBucketAndNode(bucketName);
+  return client.initiateNewMultipartUpload(bucketName, key, {
+    'Content-Type': contentType || 'application/octet-stream',
+  });
+}
+
+// `data` must be a Buffer: the SDK needs the full body up front to set
+// Content-Length (and, against an http storage node, to sign its sha256).
+export async function uploadMultipartPart(bucketName, key, uploadId, partNumber, data) {
+  const { client } = await getBucketAndNode(bucketName);
+  const { etag } = await client.uploadPart(
+    { bucketName, objectName: key, uploadID: encodeURIComponent(uploadId), partNumber, headers: {} },
+    data
+  );
+  return etag;
+}
+
+export async function listMultipartParts(bucketName, key, uploadId) {
+  const { client } = await getBucketAndNode(bucketName);
+  return client.listParts(bucketName, key, uploadId); // [{ part, etag, size }]
+}
+
+export async function completeMultipartUpload(bucketName, key, uploadId, parts) {
+  const { client } = await getBucketAndNode(bucketName);
+  await client.completeMultipartUpload(bucketName, key, uploadId, parts);
+}
+
+export async function abortMultipartUpload(bucketName, key, uploadId) {
+  const { client } = await getBucketAndNode(bucketName);
+  await client.abortMultipartUpload(bucketName, key, encodeURIComponent(uploadId));
+}
+
+// Size and etag of a stored object, or null if storage says there isn't one. Unlike
+// statFile, any other failure throws: "couldn't ask" must not read as "not there".
+export async function findStoredObject(bucketName, key) {
+  const { client } = await getBucketAndNode(bucketName);
+  try {
+    const { size, etag } = await client.statObject(bucketName, key);
+    return { size, etag };
+  } catch (err) {
+    if (err.code === 'NotFound' || err.code === 'NoSuchKey') return null;
+    throw err;
+  }
+}
+
 export async function statFile(bucketName, key) {
   const { client } = await getBucketAndNode(bucketName);
   try {

@@ -11,6 +11,9 @@ import { nodeAxiosAgents } from '../services/nodeEndpoint.js';
 // and must never be used here.
 const STORAGE_NODE_SIGNING_REGION = 'us-east-1';
 
+// How long to wait for a storage node to answer a proxied request (see proxyToMinIO).
+const STORAGE_PROXY_TIMEOUT_MS = Number(process.env.STORAGE_PROXY_TIMEOUT_MS) || 120_000;
+
 /**
  * Proxy S3 request to the appropriate MinIO node
  */
@@ -68,6 +71,12 @@ export async function proxyToMinIO(request, bucketName) {
     // received, so a large object that's actively streaming (even slowly) is never
     // killed by it. Only a backend that never responds, or a transfer that stalls
     // completely for the full duration, trips it.
+    //
+    // Note the header deadline also covers uploading the request body: for a PUT /
+    // UploadPart the node only answers after it has received and stored the whole
+    // part, so a slow or busy node needs more than 30s here. Raised to 120s after
+    // a 3Speak migrator run (Dec 2026) saw ~1 in 8 uploads time out at 30s.
+    // Override with STORAGE_PROXY_TIMEOUT_MS.
     const response = await axios({
       method: request.method,
       url: minioUrl,
@@ -76,7 +85,7 @@ export async function proxyToMinIO(request, bucketName) {
       validateStatus: () => true, // Don't throw on any status code
       maxRedirects: 0,
       ...nodeAxiosAgents(node.endpoint),
-      timeout: 30000,
+      timeout: STORAGE_PROXY_TIMEOUT_MS,
       responseType: 'stream',
     });
 
