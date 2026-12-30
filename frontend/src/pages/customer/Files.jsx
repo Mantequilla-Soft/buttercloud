@@ -7,14 +7,25 @@ import { listFiles, uploadFile, downloadFile, deleteFile } from '../../api/files
 import { formatBytes, getFileType } from '../../utils/format';
 import { getSharedFiles, clearSharedFiles } from '../../utils/sharedFiles';
 import { I } from '../../components/Icons';
+import { useModalFocus, MOBILE_QUERY } from '../../hooks/useModalFocus';
 
 // ─── Detail Rail ────────────────────────────────────────────────────────────
 
-const isTouch = () => window.matchMedia?.('(hover: none)').matches;
+// A tap opens a folder; a mouse click only selects it (double-click opens). Decided per
+// event from the pointer that made it, since touchscreen laptops can have both.
+const isTouchClick = e => {
+  const type = e.nativeEvent?.pointerType;
+  if (type) return type !== 'mouse';
+  return window.matchMedia?.('(hover: none)').matches; // browsers whose click isn't a PointerEvent
+};
 
 const PREVIEW_SIZE_LIMIT = 50 * 1024 * 1024; // auto-fetch up to 50 MB
 
 function DetailRail({ file, onClose, onDelete, token }) {
+  const railRef = useRef(null);
+  // Full-screen on phones, so it behaves as a modal dialog there.
+  const [isSheet] = useState(() => window.matchMedia?.(MOBILE_QUERY).matches ?? false);
+  useModalFocus(() => railRef.current, isSheet, onClose);
   const fileType = file ? getFileType(file.name) : null;
   const isImage = fileType === 'img';
   const isVideo = fileType === 'video';
@@ -103,10 +114,17 @@ function DetailRail({ file, onClose, onDelete, token }) {
   }
 
   return (
-    <div className="rail">
+    <div
+      className="rail"
+      ref={railRef}
+      tabIndex={-1}
+      role={isSheet ? 'dialog' : 'complementary'}
+      aria-modal={isSheet || undefined}
+      aria-label={file ? `Details for ${file.name}` : 'Details'}
+    >
       <div className="rail-hd">
         <span className="title">Details</span>
-        <button className="icon-btn" onClick={onClose} style={{ border: 'none', cursor: 'pointer' }}>
+        <button className="icon-btn" onClick={onClose} aria-label="Close details" style={{ border: 'none', cursor: 'pointer' }}>
           {I.chevR({ size: 16 })}
         </button>
       </div>
@@ -463,7 +481,7 @@ export default function Files() {
 
             {/* Folders */}
             {folders.map(folder => (
-              <div key={folder.key} className="row no-cost" onDoubleClick={() => navigateInto(folder.key)} onClick={() => { if (isTouch()) navigateInto(folder.key); }} style={{ cursor: 'default' }}>
+              <div key={folder.key} className="row no-cost" onDoubleClick={() => navigateInto(folder.key)} onClick={e => { if (isTouchClick(e)) navigateInto(folder.key); }} style={{ cursor: 'default' }}>
                 <span className="cb" />
                 <div className="ico folder">{I.folder({ size: 13 })}</div>
                 <div className="fname"><span className="name">{folder.name}</span></div>

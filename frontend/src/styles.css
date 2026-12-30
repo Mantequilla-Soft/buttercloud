@@ -904,10 +904,12 @@ button { font-family: inherit; }
     z-index: 300;
     overflow-y: auto;
     transform: translateX(-100%);
-    transition: transform .22s ease;
+    /* hidden once slid away, so its links leave the Tab order while closed */
+    visibility: hidden;
+    transition: transform .22s ease, visibility 0s linear .22s;
     box-shadow: 0 0 40px oklch(0 0 0 / .45);
   }
-  body.nav-open .sidebar { transform: none; }
+  body.nav-open .sidebar { transform: none; visibility: visible; transition: transform .22s ease; }
   .nav-backdrop {
     display: block;
     position: fixed; inset: 0; z-index: 290;
@@ -925,7 +927,11 @@ button { font-family: inherit; }
   .hide-mobile { display: none !important; }
   .bucket-chip { max-width: 40vw; }
   .bucket-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-  .topbar .btn .btn-label { display: none; }
+  /* visually hidden, still read by screen readers (these are the buttons' only text) */
+  .topbar .btn .btn-label {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
   .topbar .btn { padding: 0 10px; }
 
   /* Verification banner flows in the column instead of floating */
@@ -952,10 +958,11 @@ button { font-family: inherit; }
 
   /* Fixed-column data tables scroll sideways instead of crushing */
   .files.table-wide { overflow-x: auto; -webkit-overflow-scrolling: touch; }
-  .files.table-wide > * { min-width: 680px; }
+  /* only the grid rows (header + data), not loading/empty messages */
+  .files.table-wide > [style*="grid-template-columns"] { min-width: 680px; }
 
   /* Misc page layouts */
-  .split-side { grid-template-columns: 1fr !important; }
+  .split-side { grid-template-columns: minmax(0, 1fr) !important; } /* lets wide tables scroll inside */
   .field-row { grid-template-columns: 1fr !important; gap: 4px !important; }
   .page-hd > div[style*="relative"], .page-hd input { width: 100% !important; }
   .cost-strip { grid-template-columns: 1fr 1fr; }
