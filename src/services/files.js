@@ -158,12 +158,13 @@ export async function abortMultipartUpload(bucketName, key, uploadId) {
 }
 
 // Parts of an upload that's never completed or aborted (tab closed, laptop slept)
+// and has received no part for a day
 // sit on the storage node taking space without showing up in the bucket listing
 // or anyone's usage. Run periodically from startServer. A record is only dropped
 // once the storage node confirms the upload is gone, so an unreachable node just
 // means it's retried on the next sweep.
-export async function abortStaleMultipartUploads(maxAgeMs = 24 * 60 * 60 * 1000) {
-  const stale = await MultipartUploadModel.listOlderThan(new Date(Date.now() - maxAgeMs));
+export async function abortStaleMultipartUploads(maxIdleMs = 24 * 60 * 60 * 1000) {
+  const stale = await MultipartUploadModel.listIdleSince(new Date(Date.now() - maxIdleMs));
   let aborted = 0;
   for (const upload of stale) {
     try {

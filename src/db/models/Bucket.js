@@ -75,6 +75,21 @@ export class BucketModel {
     return result;
   }
 
+  // Adds bytes to usage only if the result stays within quota, in one atomic update,
+  // so concurrent uploads can't each pass a separate read-then-check. Returns
+  // whether the bytes were reserved; give them back with incrementUsage(-bytes).
+  static async reserveUsage(bucketId, bytes) {
+    const res = await buckets().updateOne(
+      {
+        _id: new ObjectId(bucketId),
+        deleted_at: null,
+        $expr: { $lte: [{ $add: [{ $ifNull: ['$current_usage_bytes', 0] }, bytes] }, '$quota_bytes'] },
+      },
+      { $inc: { current_usage_bytes: bytes }, $set: { updated_at: new Date() } }
+    );
+    return res.modifiedCount === 1;
+  }
+
   static async incrementUsage(bucketId, bytes) {
     return buckets().updateOne(
       { _id: new ObjectId(bucketId) },

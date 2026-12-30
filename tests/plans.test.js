@@ -166,6 +166,28 @@ describe('PATCH /api/v1/admin/plans/:plan', () => {
     expect(empty.statusCode).toBe(400);
   });
 
+  it('rejects inherited property names as unknown fields instead of failing with 500', async () => {
+    await seedStarter();
+    const { auth } = await createUser({ email: 'admin@example.com', is_admin: true });
+    for (const field of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+      const res = await patchPlan('starter', JSON.parse(`{"${field}": 1}`), auth);
+      expect(res.statusCode, field).toBe(400);
+    }
+  });
+
+  it('resizes buckets when storage_gb is re-sent unchanged, so a failed resize can be repaired', async () => {
+    await seedStarter();
+    const { auth } = await createUser({ email: 'admin@example.com', is_admin: true });
+    const { user } = await createUser({ email: 'a@example.com', plan: 'starter' });
+    const current = (await QuotaModel.findByPlan('starter')).limits.storage_gb;
+    const b = await BucketModel.create({ user_id: user._id.toString(), bucket_name: 'stale', node_id: new ObjectId().toString(), quota_bytes: 1 });
+
+    const res = await patchPlan('starter', { storage_gb: current }, auth);
+    expect(res.statusCode).toBe(200);
+    expect(res.json().change_history).toHaveLength(0); // nothing changed on the plan itself
+    expect((await BucketModel.findById(b._id.toString())).quota_bytes).toBe(Math.floor(current * 1024 ** 3));
+  });
+
   it('returns 404 for an unknown plan', async () => {
     const { auth } = await createUser({ email: 'admin@example.com', is_admin: true });
     const res = await patchPlan('platinum', { base_monthly_usd: 100 }, auth);

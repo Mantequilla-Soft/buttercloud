@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest';
 import FormData from 'form-data';
+import { ObjectId } from 'mongodb';
 import { createServer } from '../src/server.js';
 import { UserModel } from '../src/db/models/User.js';
 import { BucketModel } from '../src/db/models/Bucket.js';
@@ -303,5 +304,81 @@ describe('/api/v1/files/multipart', () => {
     expect(res.statusCode).toBe(200);
     expect(mockAbort).toHaveBeenCalledTimes(1);
     expect((await partRequest(token, uploadId, 2, 10)).statusCode).toBe(404);
+  });
+
+  it('lets only one of two concurrent completions fit when both together exceed quota', async () => {
+    const { token, id } = await setupUserWithQuota(1);
+    const bucket = await BucketModel.findByUserId(id);
+    await BucketModel.update(bucket._id.toString(), { quota_bytes: 40, current_usage_bytes: 0 });
+
+    const a = (await initRequest(token, 15, 'a.bin')).json().uploadId;
+    await partRequest(token, a, 1, 15);
+    // Usage drops after A's init so B fits at init too (e.g. a file was deleted).
+    const b = (await initRequest(token, 15, 'b.bin')).json().uploadId;
+    await partRequest(token, b, 1, 15);
+    await BucketModel.update(bucket._id.toString(), { current_usage_bytes: 20 });
+
+    const [ra, rb] = await Promise.all([completeRequest(token, a), completeRequest(token, b)]);
+    expect([ra.statusCode, rb.statusCode].sort()).toEqual([200, 403]);
+    expect((await BucketModel.findByUserId(id)).current_usage_bytes).toBe(35);
+  });
+
+  it('completes an upload once even if complete is sent twice at the same time', async () => {
+    const { token, id } = await setupUserWithQuota(1);
+    const { uploadId } = (await initRequest(token, 15)).json();
+    await partRequest(token, uploadId, 1, 15);
+
+    const results = await Promise.all([completeRequest(token, uploadId), completeRequest(token, uploadId)]);
+    expect(results.filter(r => r.statusCode === 200)).toHaveLength(1);
+    expect(mockComplete).toHaveBeenCalledTimes(1);
+    expect((await BucketModel.findByUserId(id)).current_usage_bytes).toBe(15);
+  });
+
+  it('gives the reservation back if assembling on the node fails, so the client can retry', async () => {
+    const { token, id } = await setupUserWithQuota(1);
+    const { uploadId } = (await initRequest(token, 15)).json();
+    await partRequest(token, uploadId, 1, 15);
+
+    mockComplete.mockRejectedValueOnce(new Error('node down'));
+    expect((await completeRequest(token, uploadId)).statusCode).toBe(500);
+    expect((await BucketModel.findByUserId(id)).current_usage_bytes).toBe(0);
+
+    expect((await completeRequest(token, uploadId)).statusCode).toBe(200);
+    expect((await BucketModel.findByUserId(id)).current_usage_bytes).toBe(15);
+  });
+
+  it('counts uploads still in progress against the quota at init', async () => {
+    const { token, id } = await setupUserWithQuota(1);
+    const bucket = await BucketModel.findByUserId(id);
+    await BucketModel.update(bucket._id.toString(), { quota_bytes: 25, current_usage_bytes: 0 });
+
+    expect((await initRequest(token, 15, 'a.bin')).statusCode).toBe(200);
+    expect((await initRequest(token, 15, 'b.bin')).statusCode).toBe(403);
+  });
+
+  it('cancels the storage upload if its record cannot be saved', async () => {
+    const { token } = await setupUserWithQuota(1);
+    const spy = vi.spyOn(MultipartUploadModel, 'create').mockRejectedValueOnce(new Error('db down'));
+
+    expect((await initRequest(token, 15)).statusCode).toBe(500);
+    expect(mockAbort).toHaveBeenCalledWith(expect.any(String), 'big.bin', await mockStart.mock.results[0].value);
+    spy.mockRestore();
+  });
+
+  it('sweeps uploads by idle time, not age', async () => {
+    const { token, id } = await setupUserWithQuota(1);
+    const { uploadId } = (await initRequest(token, TWO_PART_SIZE)).json();
+    const db = getDB();
+    const old = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+    // Started three days ago, but a part just arrived: still active.
+    await db.collection('multipart_uploads').updateOne({ _id: new ObjectId(uploadId) }, { $set: { created_at: old, last_activity_at: old } });
+    await partRequest(token, uploadId, 2, 10);
+
+    expect(await MultipartUploadModel.listIdleSince(new Date(Date.now() - 24 * 60 * 60 * 1000))).toHaveLength(0);
+
+    await db.collection('multipart_uploads').updateOne({ _id: new ObjectId(uploadId) }, { $set: { last_activity_at: old } });
+    const idle = await MultipartUploadModel.listIdleSince(new Date(Date.now() - 24 * 60 * 60 * 1000));
+    expect(idle.map(u => u._id.toString())).toEqual([uploadId]);
+    expect(await MultipartUploadModel.findForUser(uploadId, id)).not.toBeNull();
   });
 });

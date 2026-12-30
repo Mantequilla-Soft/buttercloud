@@ -215,21 +215,31 @@ export async function registerFileRoutes(fastify) {
       if (!bucket) {
         return reply.code(404).send({ error: 'bucket_not_found' });
       }
-      if (size > bucket.quota_bytes - bucket.current_usage_bytes) {
+      // Uploads still in progress count against the quota too, so many parallel
+      // inits can't each claim the same free space. Completion re-checks atomically.
+      const pending = await MultipartUploadModel.pendingBytes(bucket._id.toString());
+      if (size > bucket.quota_bytes - bucket.current_usage_bytes - pending) {
         throw httpError(403, 'QuotaExceeded', 'Storage quota exceeded');
       }
 
       const storageUploadId = await startMultipartUpload(bucket.bucket_name, key, contentType);
-      const upload = await MultipartUploadModel.create({
-        upload_id: storageUploadId,
-        user_id: user.id,
-        bucket_id: bucket._id.toString(),
-        bucket_name: bucket.bucket_name,
-        key,
-        size,
-        part_size: MULTIPART_PART_SIZE,
-        content_type: contentType,
-      });
+      let upload;
+      try {
+        upload = await MultipartUploadModel.create({
+          upload_id: storageUploadId,
+          user_id: user.id,
+          bucket_id: bucket._id.toString(),
+          bucket_name: bucket.bucket_name,
+          key,
+          size,
+          part_size: MULTIPART_PART_SIZE,
+          content_type: contentType,
+        });
+      } catch (err) {
+        // Without a record nothing could ever clean this upload up, so cancel it now.
+        await abortMultipartUpload(bucket.bucket_name, key, storageUploadId).catch(() => {});
+        throw err;
+      }
 
       return reply.code(200).send({
         uploadId: upload._id.toString(),
@@ -268,6 +278,7 @@ export async function registerFileRoutes(fastify) {
 
       const data = await readPartBody(request.body, expected);
       const etag = await uploadMultipartPart(upload.bucket_name, upload.key, upload.upload_id, partNumber, data);
+      await MultipartUploadModel.touch(upload._id.toString());
 
       return reply.code(200).send({ partNumber, etag });
     } catch (error) {
@@ -299,21 +310,32 @@ export async function registerFileRoutes(fastify) {
         });
       }
 
-      // Re-checked against fresh usage: other uploads may have landed since init.
-      const bucket = await BucketModel.findById(upload.bucket_id.toString());
-      if (upload.size > bucket.quota_bytes - bucket.current_usage_bytes) {
+      const uploadId = upload._id.toString();
+      const bucketId = upload.bucket_id.toString();
+      if (!await MultipartUploadModel.claimForCompletion(uploadId)) {
+        throw httpError(409, 'upload_in_progress', 'This upload is already being completed');
+      }
+
+      // Reserve the bytes in one atomic update before assembling, so concurrent
+      // completions can't each pass a separate read-then-check of usage.
+      if (!await BucketModel.reserveUsage(bucketId, upload.size)) {
         await abortMultipartUpload(upload.bucket_name, upload.key, upload.upload_id).catch(() => {});
-        await MultipartUploadModel.delete(upload._id.toString());
+        await MultipartUploadModel.delete(uploadId);
         throw httpError(403, 'QuotaExceeded', 'Storage quota exceeded');
       }
 
-      await completeMultipartUpload(
-        upload.bucket_name, upload.key, upload.upload_id,
-        parts.map(p => ({ part: p.part, etag: p.etag }))
-      );
-      await MultipartUploadModel.delete(upload._id.toString());
+      try {
+        await completeMultipartUpload(
+          upload.bucket_name, upload.key, upload.upload_id,
+          parts.map(p => ({ part: p.part, etag: p.etag }))
+        );
+      } catch (err) {
+        await BucketModel.incrementUsage(bucketId, -upload.size); // give the reservation back
+        await MultipartUploadModel.releaseClaim(uploadId); // the client may retry
+        throw err;
+      }
+      await MultipartUploadModel.delete(uploadId);
 
-      await BucketModel.incrementUsage(upload.bucket_id.toString(), upload.size);
       trackUsageAsync(() => UsageMetricModel.incrementUpload(user.id, new Date(), upload.size));
 
       return reply.code(200).send({ uploaded: [{ filename: upload.key, size: upload.size }] });

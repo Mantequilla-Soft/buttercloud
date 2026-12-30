@@ -21,6 +21,7 @@ export class MultipartUploadModel {
       part_size: data.part_size,
       content_type: data.content_type,
       created_at: new Date(),
+      last_activity_at: new Date(),
     };
     await multipartUploads().insertOne(doc);
     return doc;
@@ -31,8 +32,42 @@ export class MultipartUploadModel {
     return multipartUploads().findOne({ _id: new ObjectId(id), user_id: new ObjectId(userId) });
   }
 
-  static async listOlderThan(date) {
-    return multipartUploads().find({ created_at: { $lt: date } }).toArray();
+  // Uploads with no part received since `date`. A slow 50 GB upload can run past a
+  // day, so idleness, not age, is what marks one as abandoned. Rows written before
+  // last_activity_at existed fall back to created_at.
+  static async listIdleSince(date) {
+    return multipartUploads().find({
+      $or: [
+        { last_activity_at: { $lt: date } },
+        { last_activity_at: { $exists: false }, created_at: { $lt: date } },
+      ],
+    }).toArray();
+  }
+
+  static async touch(id) {
+    await multipartUploads().updateOne({ _id: new ObjectId(id) }, { $set: { last_activity_at: new Date() } });
+  }
+
+  // Bytes declared by this bucket's uploads still in progress.
+  static async pendingBytes(bucketId) {
+    const [row] = await multipartUploads().aggregate([
+      { $match: { bucket_id: new ObjectId(bucketId), completing: { $ne: true } } },
+      { $group: { _id: null, total: { $sum: '$size' } } },
+    ]).toArray();
+    return row ? row.total : 0;
+  }
+
+  // Marks an upload as completing, once: a second concurrent complete gets false.
+  static async claimForCompletion(id) {
+    const res = await multipartUploads().updateOne(
+      { _id: new ObjectId(id), completing: { $ne: true } },
+      { $set: { completing: true, last_activity_at: new Date() } }
+    );
+    return res.modifiedCount === 1;
+  }
+
+  static async releaseClaim(id) {
+    await multipartUploads().updateOne({ _id: new ObjectId(id) }, { $unset: { completing: '' } });
   }
 
   static async delete(id) {

@@ -162,6 +162,7 @@ function PlanCard({ plan, onSave }) {
                   <div style={labelStyle}>{f.label} <span style={{ textTransform: 'none', letterSpacing: 0 }}>({f.unit})</span></div>
                   <input
                     type="number" min="0" step="any"
+                    aria-label={`${f.label} (${f.unit})`}
                     value={form[f.key]}
                     onChange={e => setForm({ ...form, [f.key]: e.target.value })}
                     style={inputStyle}
@@ -224,7 +225,7 @@ export default function AdminPlans() {
 
   async function handleSave(planName, patch) {
     const updated = await updatePlan(token, planName, patch);
-    setPlans(plans.map(p => (p.plan === planName ? updated : p)));
+    setPlans(prev => prev.map(p => (p.plan === planName ? updated : p))); // functional: overlapping saves must not undo each other
   }
 
   return (

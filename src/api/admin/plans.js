@@ -67,7 +67,7 @@ export async function registerAdminPlanRoutes(fastify) {
       const { plan } = request.params;
       const body = request.body || {};
 
-      const unknown = Object.keys(body).filter(k => !(k in VALIDATORS));
+      const unknown = Object.keys(body).filter(k => !Object.hasOwn(VALIDATORS, k)); // not `in`: that matches constructor, toString…
       if (unknown.length) {
         return reply.code(400).send({ error: 'unknown_fields', message: `Unknown field(s): ${unknown.join(', ')}` });
       }
@@ -92,22 +92,23 @@ export async function registerAdminPlanRoutes(fastify) {
         if (from !== value) changes[key] = { from: from ?? null, to: value };
       }
 
-      if (Object.keys(changes).length === 0) {
-        const count = (await UserModel.countByPlan())[plan] || 0;
-        return reply.code(200).send({ ...serializePlan(existing, count), buckets_updated: 0 });
+      if (Object.keys(changes).length > 0) {
+        const admin = await UserModel.findById(request.user.id);
+        await QuotaModel.update(plan, body, { updatedBy: request.user.id });
+        await QuotaModel.recordChange(plan, {
+          at: new Date(),
+          by_user_id: request.user.id,
+          by_email: admin?.email || null,
+          changes,
+        });
       }
 
-      const admin = await UserModel.findById(request.user.id);
-      await QuotaModel.update(plan, body, { updatedBy: request.user.id });
-      await QuotaModel.recordChange(plan, {
-        at: new Date(),
-        by_user_id: request.user.id,
-        by_email: admin?.email || null,
-        changes,
-      });
-
+      // Resize buckets whenever storage_gb is sent, even if the plan already holds
+      // that value: if an earlier resize failed after the plan was saved, repeating
+      // the same PATCH is how an admin repairs it. The dashboard sends only changed
+      // fields, so ordinary saves don't trigger this.
       let bucketsUpdated = 0;
-      if (changes.storage_gb) {
+      if (Object.hasOwn(body, 'storage_gb')) {
         const userIds = await UserModel.idsByPlan(plan);
         bucketsUpdated = await BucketModel.setQuotaForUsers(userIds, Math.floor(body.storage_gb * 1024 ** 3));
       }
