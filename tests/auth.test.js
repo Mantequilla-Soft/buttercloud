@@ -151,6 +151,14 @@ describe('POST /api/v1/auth/reset-password', () => {
     expect(res.statusCode).toBe(401);
   });
 
+  it('rejects a Mongo operator object as the token (NoSQL injection)', async () => {
+    await getForgotToken(); // leaves a pending reset_token on the user
+    const res = await post('/api/v1/auth/reset-password', { token: { $ne: null }, new_password: 'Hacked123A' });
+    expect(res.statusCode).toBe(400);
+    const login = await post('/api/v1/auth/login', { email: EMAIL, password: 'Hacked123A' });
+    expect(login.statusCode).toBe(401);
+  });
+
   it('returns 400 for an invalid token', async () => {
     const res = await post('/api/v1/auth/reset-password', { token: 'not-a-real-token', new_password: 'NewPass123' });
     expect(res.statusCode).toBe(400);

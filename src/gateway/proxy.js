@@ -3,6 +3,7 @@ import aws4 from 'aws4';
 import { BucketModel } from '../db/models/Bucket.js';
 import { StorageNodeModel } from '../db/models/StorageNode.js';
 import { resolveNodeCredentials } from '../services/nodeCredentials.js';
+import { nodeAxiosAgents } from '../services/nodeEndpoint.js';
 
 // Buckets are created on the storage node with this region (see
 // services/files.js's getMinioClient) — node.region is a separate,
@@ -46,9 +47,15 @@ export async function proxyToMinIO(request, bucketName) {
   // `auth: { username, password }`, which makes axios send HTTP Basic auth —
   // not a SigV4 signature — hence every proxied request bouncing off the node
   // with "the authorization mechanism you have provided is not supported."
+  assertPathInBucket(request.url, bucketName);
+
   const { accessKey, secretKey } = resolveNodeCredentials(node);
   const signed = signForNode(node, accessKey, secretKey, request.method, request.url, buildProxyHeaders(request));
   const minioUrl = `${new URL(node.endpoint).origin}${signed.path}`;
+  // Belt and braces: whatever URL normalisation happens, the request must still
+  // land inside this bucket on the node.
+  const finalPath = new URL(minioUrl).pathname;
+  if (finalPath !== `/${bucketName}` && !finalPath.startsWith(`/${bucketName}/`)) throw invalidPathError();
 
   try {
     // Forward the request to MinIO. responseType: 'stream' is the key piece here —
@@ -77,6 +84,7 @@ export async function proxyToMinIO(request, bucketName) {
       data: request.body,
       validateStatus: () => true, // Don't throw on any status code
       maxRedirects: 0,
+      ...nodeAxiosAgents(node.endpoint),
       timeout: STORAGE_PROXY_TIMEOUT_MS,
       responseType: 'stream',
     });
@@ -94,6 +102,35 @@ export async function proxyToMinIO(request, bucketName) {
       statusCode: 500,
     };
   }
+}
+
+/**
+ * Refuse any proxied path that could escape its bucket.
+ *
+ * request.url is forwarded to the node as-is, and URL parsing collapses dot
+ * segments: "/my-bucket/../api/v0/config/show" reaches "/api/v0/config/show"
+ * on the node. That was used in Dec 2026 to drive a local IPFS API through the
+ * proxy. So the path must start with the bucket name, and no segment, raw or
+ * percent-decoded, may be "." or "..". Backslashes count as separators because
+ * WHATWG URL parsing treats them as "/" for http(s).
+ */
+export function assertPathInBucket(pathWithQuery, bucketName) {
+  const rawPath = String(pathWithQuery || '').split('?')[0];
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    throw invalidPathError();
+  }
+  for (const path of [rawPath, decoded]) {
+    const segments = path.split(/[\\/]/);
+    if (segments.some(seg => seg === '.' || seg === '..')) throw invalidPathError();
+    if (segments[0] !== '' || segments[1] !== bucketName) throw invalidPathError();
+  }
+}
+
+function invalidPathError() {
+  return { code: 'InvalidRequest', message: 'Invalid request path', statusCode: 400 };
 }
 
 /**
@@ -186,8 +223,11 @@ export async function headObjectInMinIO(bucketName, objectKey) {
       url: `${new URL(node.endpoint).origin}${signed.path}`,
       headers: signed.headers,
       validateStatus: () => true,
+      maxRedirects: 0,
       timeout: 10000,
+      ...nodeAxiosAgents(node.endpoint),
     });
+    if (response.status < 200 || response.status >= 300) return 0;
     return parseInt(response.headers['content-length'] || '0');
   } catch {
     return 0;

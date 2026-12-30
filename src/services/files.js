@@ -3,6 +3,7 @@ import { BucketModel } from '../db/models/Bucket.js';
 import { StorageNodeModel } from '../db/models/StorageNode.js';
 import { config } from '../config.js';
 import { resolveNodeCredentials } from './nodeCredentials.js';
+import { nodeAgent } from './nodeEndpoint.js';
 
 export function getMinioClient(node) {
   const endpoint = node ? node.endpoint : config.minio.internalEndpoint;
@@ -18,6 +19,7 @@ export function getMinioClient(node) {
     // migration.js) — setting it explicitly skips the SDK's own getBucketRegion()
     // network round-trip on every call, including presignedGetObject.
     region: 'us-east-1',
+    transportAgent: nodeAgent(endpoint),
   });
 }
 
@@ -45,46 +47,44 @@ export async function createBucketInMinIO(bucketName, node) {
   }
 }
 
-export async function listFiles(bucketName, prefix = '') {
+export const LIST_PAGE_SIZE = 200;
+export const LIST_MAX_PAGE_SIZE = 1000;
+
+// One page of a folder: up to `limit` entries (files and sub-folders together), plus
+// `next_token` for the next page, or null on the last one. Listing a whole folder at
+// once never finishes on big buckets.
+export async function listFiles(bucketName, prefix = '', { limit = LIST_PAGE_SIZE, token = '' } = {}) {
   const { client } = await getBucketAndNode(bucketName);
 
-  return new Promise((resolve, reject) => {
-    const files = [];
-    const folders = new Set();
+  const result = await client.listObjectsV2Query(bucketName, prefix, token, '/', limit, '');
 
-    const stream = client.listObjectsV2(bucketName, prefix, false);
-
-    stream.on('data', (obj) => {
-      if (obj.prefix) {
-        folders.add(obj.prefix);
-      } else if (obj.name && !obj.name.endsWith('/')) {
-        // Skip zero-byte folder marker objects (key ends with /)
-        files.push({
-          kind: 'file',
-          key: obj.name,
-          name: obj.name.split('/').pop(),
-          size: obj.size,
-          modified: obj.lastModified,
-        });
-      }
-    });
-
-    stream.on('error', (err) => {
-      err.statusCode = 500;
-      reject(err);
-    });
-
-    stream.on('end', () => {
-      resolve({
-        files,
-        folders: [...folders].map((p) => ({
-          kind: 'folder',
-          key: p,
-          name: p.replace(prefix, '').replace(/\/$/, ''),
-        })),
+  const files = [];
+  const folders = [];
+  for (const obj of result.objects) {
+    if (obj.prefix) {
+      folders.push({
+        kind: 'folder',
+        key: obj.prefix,
+        name: obj.prefix.slice(prefix.length).replace(/\/$/, ''),
       });
-    });
-  });
+    } else if (obj.name && !obj.name.endsWith('/')) {
+      // Skip zero-byte folder marker objects (key ends with /)
+      files.push({
+        kind: 'file',
+        key: obj.name,
+        name: obj.name.split('/').pop(),
+        size: obj.size,
+        modified: obj.lastModified,
+      });
+    }
+  }
+
+  const truncated = result.isTruncated === true || result.isTruncated === 'true';
+  return {
+    files,
+    folders,
+    next_token: truncated && result.nextContinuationToken ? String(result.nextContinuationToken) : null,
+  };
 }
 
 export async function downloadFile(bucketName, key) {

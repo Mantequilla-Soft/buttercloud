@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest';
 import FormData from 'form-data';
+import * as Minio from 'minio';
 import { ObjectId } from 'mongodb';
 import { createServer } from '../src/server.js';
 import { UserModel } from '../src/db/models/User.js';
@@ -174,6 +175,58 @@ describe('POST /api/v1/files/upload', () => {
     const [, , dataArg] = mockUploadFile.mock.calls[0];
     expect(Buffer.isBuffer(dataArg)).toBe(false);
     expect(typeof dataArg.pipe).toBe('function');
+  });
+});
+
+// ─── GET /api/v1/files (paged listing) ─────────────────────────────────────────
+
+describe('GET /api/v1/files', () => {
+  it('returns one page and a token for the next', async () => {
+    const { token } = await setupUserWithQuota(1);
+    const spy = vi.spyOn(Minio.Client.prototype, 'listObjectsV2Query').mockResolvedValue({
+      objects: [
+        { prefix: 'videos/', size: 0 },
+        { name: 'a.txt', size: 3, lastModified: new Date('2026-12-01T00:00:00Z') },
+        { name: 'marker/', size: 0, lastModified: new Date() },
+      ],
+      isTruncated: true,
+      nextContinuationToken: 'tok-2',
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/api/v1/files?limit=3', headers: { Authorization: `Bearer ${token}` } });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.folders).toEqual([{ kind: 'folder', key: 'videos/', name: 'videos' }]);
+    expect(body.files.map(f => f.key)).toEqual(['a.txt']);
+    expect(body.next_token).toBe('tok-2');
+    expect(spy).toHaveBeenCalledWith(expect.any(String), '', '', '/', 3, '');
+    spy.mockRestore();
+  });
+
+  it('passes the token through and ends with next_token null', async () => {
+    const { token } = await setupUserWithQuota(1);
+    const spy = vi.spyOn(Minio.Client.prototype, 'listObjectsV2Query').mockResolvedValue({
+      objects: [{ name: 'videos/b.mp4', size: 9, lastModified: new Date() }],
+      isTruncated: false,
+      nextContinuationToken: '',
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/api/v1/files?prefix=videos/&token=tok-2', headers: { Authorization: `Bearer ${token}` } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().next_token).toBeNull();
+    expect(res.json().files[0]).toMatchObject({ key: 'videos/b.mp4', name: 'b.mp4' });
+    expect(spy).toHaveBeenCalledWith(expect.any(String), 'videos/', 'tok-2', '/', 200, '');
+    spy.mockRestore();
+  });
+
+  it('rejects a bad limit or a non-string token', async () => {
+    const { token } = await setupUserWithQuota(1);
+    const auth = { Authorization: `Bearer ${token}` };
+    for (const url of ['/api/v1/files?limit=0', '/api/v1/files?limit=5000', '/api/v1/files?limit=abc']) {
+      expect((await app.inject({ method: 'GET', url, headers: auth })).json().error).toBe('invalid_limit');
+    }
+    const res = await app.inject({ method: 'GET', url: '/api/v1/files?token=a&token=b', headers: auth });
+    expect(res.json().error).toBe('invalid_request');
   });
 });
 

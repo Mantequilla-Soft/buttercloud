@@ -392,6 +392,7 @@ Checklist before going live:
 - [ ] HTTPS on all public endpoints
 - [ ] MongoDB backups configured
 - [ ] Firewall: only port 443 public on the app server; each storage node's S3 port restricted to the specific app server IP(s) that need it (private networking between them if your provider supports it, rather than individual public-IP firewall rules per app server)
+- [ ] Storage nodes on private addresses listed in `STORAGE_NODE_PRIVATE_ENDPOINTS` (`node scripts/check-nodes.js` shows any that are missing)
 - [ ] `NODE_ENV=production` in `.env`
 - [ ] SMTP configured and test email verified
 - [ ] `HIVE_ACCOUNT` set and receiving test transfers

@@ -223,10 +223,15 @@ export default function Files() {
   const [files, setFiles] = useState([]);
   const [folders, setFolders] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [nextToken, setNextToken] = useState(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const listSeq = useRef(0); // ignores pages that arrive after the folder changed
   const [error, setError] = useState('');
+  const [loadFailed, setLoadFailed] = useState(false); // the listing on screen may be stale
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null); // { current, total, fileName, percent }
   const [prefix, setPrefix] = useState('');
+  const prefixRef = useRef(prefix); // the folder on screen; handler closures can hold an older one
   const [selectedFile, setSelectedFile] = useState(null);
   const [noBucket, setNoBucket] = useState(false);
   const [showNewFolder, setShowNewFolder] = useState(false);
@@ -236,6 +241,8 @@ export default function Files() {
     () => new URLSearchParams(window.location.search).get('shared') === 'failed'
   );
   const fileInputRef = useRef();
+
+  useEffect(() => { prefixRef.current = prefix; }, [prefix]); // declared before the load effect so it runs first
 
   // Files shared into the installed app from another app (see public/sw.js)
   useEffect(() => {
@@ -256,21 +263,48 @@ export default function Files() {
   }, [token, prefix]);
 
   async function loadFiles() {
+    if (prefix !== prefixRef.current) return; // a reload from a folder the user has since left
+    const seq = ++listSeq.current;
     setLoading(true);
+    setLoadingMore(false);
+    setNextToken(null); // never reuse the previous listing's token, even if this load fails
     setError('');
+    setLoadFailed(false);
     setNoBucket(false);
     try {
       const result = await listFiles(token, prefix);
+      if (seq !== listSeq.current) return;
       setFiles(result.files);
       setFolders(result.folders);
+      setNextToken(result.next_token || null);
     } catch (err) {
+      if (seq !== listSeq.current) return;
       if (err.code === 'bucket_not_found') {
         setNoBucket(true);
       } else {
         setError(err.message);
+        setLoadFailed(true);
       }
     } finally {
-      setLoading(false);
+      if (seq === listSeq.current) setLoading(false);
+    }
+  }
+
+  async function loadMore() {
+    if (!nextToken || loadingMore) return;
+    const seq = listSeq.current;
+    setLoadingMore(true);
+    setError('');
+    try {
+      const result = await listFiles(token, prefix, nextToken);
+      if (seq !== listSeq.current) return;
+      setFiles(f => [...f, ...result.files]);
+      setFolders(f => [...f, ...result.folders]);
+      setNextToken(result.next_token || null);
+    } catch (err) {
+      if (seq === listSeq.current) setError(err.message);
+    } finally {
+      if (seq === listSeq.current) setLoadingMore(false);
     }
   }
 
@@ -439,6 +473,9 @@ export default function Files() {
         {error && (
           <div style={{ padding: '10px 14px', marginBottom: '16px', background: 'oklch(0.72 0.145 25 / .15)', border: '1px solid oklch(0.72 0.145 25 / .4)', borderRadius: '8px', color: 'var(--coral)', fontSize: '13px' }}>
             {error}
+            {loadFailed && (
+              <button className="btn" onClick={loadFiles} disabled={loading} style={{ marginLeft: '12px' }}>Retry</button>
+            )}
           </div>
         )}
 
@@ -559,7 +596,15 @@ export default function Files() {
               </div>
             ))}
 
-            {files.length === 0 && folders.length === 0 && (
+            {nextToken && (
+              <div style={{ padding: '16px', textAlign: 'center' }}>
+                <button className="btn" onClick={loadMore} disabled={loadingMore}>
+                  {loadingMore ? 'Loading…' : 'Load more'}
+                </button>
+              </div>
+            )}
+
+            {files.length === 0 && folders.length === 0 && !nextToken && (
               <div style={{ padding: '48px', textAlign: 'center', color: 'var(--fg-2)' }}>
                 <div style={{ marginBottom: '8px' }}>{I.bucket({ size: 32 })}</div>
                 <div style={{ fontWeight: 500, marginBottom: '4px', color: 'var(--fg-1)' }}>Empty bucket</div>

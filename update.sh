@@ -74,6 +74,16 @@ sudo -u "$INSTALL_USER" node scripts/setup-db.js \
   && success "Database up to date" \
   || warn "DB setup returned a non-zero exit — check manually if needed"
 
+# ─── storage node check ──────────────────────────────────────────────────────
+info "Checking storage node addresses…"
+# Runs with the service's own environment, since .env may be readable only by root.
+if ! systemd-run --quiet --pipe --wait --collect --uid="$INSTALL_USER" \
+  -p EnvironmentFile="$SCRIPT_DIR/.env" -p WorkingDirectory="$SCRIPT_DIR" \
+  "$(command -v node)" scripts/check-nodes.js; then
+  die "Not restarting: fix the problem above first. A node on a private address needs its origin in STORAGE_NODE_PRIVATE_ENDPOINTS in .env (see docs/storage-backends.md). Then run: systemctl restart ${SERVICE}"
+fi
+success "No storage nodes are blocked"
+
 # ─── restart service ─────────────────────────────────────────────────────────
 info "Restarting ${SERVICE}…"
 systemctl restart "$SERVICE"

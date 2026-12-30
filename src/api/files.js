@@ -7,7 +7,7 @@ import { MultipartUploadModel } from '../db/models/MultipartUpload.js';
 import {
   listFiles, downloadFile, uploadFile, deleteFile, statFile,
   startMultipartUpload, uploadMultipartPart, listMultipartParts,
-  completeMultipartUpload, abortMultipartUpload,
+  completeMultipartUpload, abortMultipartUpload, LIST_PAGE_SIZE, LIST_MAX_PAGE_SIZE,
 } from '../services/files.js';
 import { uploadOutcome, refundUpload, finishStoredUpload, discardUpload } from '../services/multipartUploads.js';
 
@@ -65,14 +65,24 @@ export async function registerFileRoutes(fastify) {
   fastify.get('/api/v1/files', async (request, reply) => {
     try {
       const user = request.user;
-      const { prefix = '' } = request.query;
+      const { prefix = '', token = '', limit } = request.query || {};
+      if (typeof prefix !== 'string' || typeof token !== 'string' || token.length > 2048) {
+        return reply.code(400).send({ error: 'invalid_request', message: 'prefix and token must be strings' });
+      }
+      let pageSize = LIST_PAGE_SIZE;
+      if (limit !== undefined) {
+        pageSize = Number(limit);
+        if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > LIST_MAX_PAGE_SIZE) {
+          return reply.code(400).send({ error: 'invalid_limit', message: `limit must be 1-${LIST_MAX_PAGE_SIZE}` });
+        }
+      }
 
       const bucket = await BucketModel.findByUserId(user.id);
       if (!bucket) {
         return reply.code(404).send({ error: 'bucket_not_found', message: 'No storage bucket found for this account' });
       }
 
-      const result = await listFiles(bucket.bucket_name, prefix);
+      const result = await listFiles(bucket.bucket_name, prefix, { limit: pageSize, token });
 
       trackUsageAsync(() => UsageMetricModel.incrementRequest(user.id, new Date(), 'get'));
 

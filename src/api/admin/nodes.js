@@ -3,6 +3,7 @@ import { StorageNodeModel } from '../../db/models/StorageNode.js';
 import { BucketModel } from '../../db/models/Bucket.js';
 import { reconcileNodeUsage } from '../../services/reconcile.js';
 import { encryptCredential } from '../../services/nodeCredentials.js';
+import { validateNodeEndpoint } from '../../services/nodeEndpoint.js';
 
 export async function registerAdminNodeRoutes(fastify) {
   // GET /api/v1/admin/nodes
@@ -64,6 +65,9 @@ export async function registerAdminNodeRoutes(fastify) {
           message: 'name, endpoint, and capacity_total_gb are required',
         });
       }
+
+      const endpointError = await validateNodeEndpoint(endpoint);
+      if (endpointError) return reply.code(400).send({ error: 'invalid_endpoint', message: endpointError });
 
       if ((access_key && !secret_key) || (!access_key && secret_key)) {
         return reply.code(400).send({
@@ -130,7 +134,16 @@ export async function registerAdminNodeRoutes(fastify) {
 
       const updates = {};
       if (name !== undefined) updates.name = name;
-      if (endpoint !== undefined) updates.endpoint = endpoint;
+      if (endpoint !== undefined) {
+        // Re-saving a node's current endpoint (e.g. while editing its name) is
+        // always allowed; only a new endpoint has to pass validation.
+        const current = await StorageNodeModel.findById(nodeId);
+        if (!current || current.endpoint !== endpoint) {
+          const endpointError = await validateNodeEndpoint(endpoint);
+          if (endpointError) return reply.code(400).send({ error: 'invalid_endpoint', message: endpointError });
+        }
+        updates.endpoint = endpoint;
+      }
       if (region !== undefined) updates['metadata.region'] = region;
       if (status !== undefined) updates.status = status;
       if (capacity_total_gb !== undefined) {

@@ -49,6 +49,8 @@ beforeAll(async () => {
   });
   await new Promise(resolve => fakeNode.listen(0, '127.0.0.1', resolve));
   nodeEndpoint = `http://127.0.0.1:${fakeNode.address().port}`;
+  // The fake node is on loopback, which the connect-time guard refuses unless allowlisted.
+  process.env.STORAGE_NODE_PRIVATE_ENDPOINTS = `${nodeEndpoint},http://127.0.0.1:1`;
 
   app = await createServer();
   await app.ready();
