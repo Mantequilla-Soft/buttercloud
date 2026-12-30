@@ -208,10 +208,13 @@ export default function Files() {
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null); // { current, total, fileName, percent }
   const [prefix, setPrefix] = useState('');
+  const prefixRef = useRef(prefix); // the folder on screen; handler closures can hold an older one
   const [selectedFile, setSelectedFile] = useState(null);
   const [noBucket, setNoBucket] = useState(false);
   const [showNewFolder, setShowNewFolder] = useState(false);
   const fileInputRef = useRef();
+
+  useEffect(() => { prefixRef.current = prefix; }, [prefix]); // declared before the load effect so it runs first
 
   useEffect(() => {
     if (!token) return;
@@ -219,9 +222,11 @@ export default function Files() {
   }, [token, prefix]);
 
   async function loadFiles() {
+    if (prefix !== prefixRef.current) return; // a reload from a folder the user has since left
     const seq = ++listSeq.current;
     setLoading(true);
     setLoadingMore(false);
+    setNextToken(null); // never reuse the previous listing's token, even if this load fails
     setError('');
     setNoBucket(false);
     try {

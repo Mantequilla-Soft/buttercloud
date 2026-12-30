@@ -3,6 +3,7 @@ import { BucketModel } from '../db/models/Bucket.js';
 import { StorageNodeModel } from '../db/models/StorageNode.js';
 import { config } from '../config.js';
 import { resolveNodeCredentials } from './nodeCredentials.js';
+import { nodeAgent } from './nodeEndpoint.js';
 
 export function getMinioClient(node) {
   const endpoint = node ? node.endpoint : config.minio.internalEndpoint;
@@ -18,6 +19,7 @@ export function getMinioClient(node) {
     // migration.js) — setting it explicitly skips the SDK's own getBucketRegion()
     // network round-trip on every call, including presignedGetObject.
     region: 'us-east-1',
+    transportAgent: nodeAgent(endpoint),
   });
 }
 

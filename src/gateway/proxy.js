@@ -3,6 +3,7 @@ import aws4 from 'aws4';
 import { BucketModel } from '../db/models/Bucket.js';
 import { StorageNodeModel } from '../db/models/StorageNode.js';
 import { resolveNodeCredentials } from '../services/nodeCredentials.js';
+import { nodeAxiosAgents } from '../services/nodeEndpoint.js';
 
 // Buckets are created on the storage node with this region (see
 // services/files.js's getMinioClient) — node.region is a separate,
@@ -74,6 +75,7 @@ export async function proxyToMinIO(request, bucketName) {
       data: request.body,
       validateStatus: () => true, // Don't throw on any status code
       maxRedirects: 0,
+      ...nodeAxiosAgents(node.endpoint),
       timeout: 30000,
       responseType: 'stream',
     });
@@ -212,8 +214,11 @@ export async function headObjectInMinIO(bucketName, objectKey) {
       url: `${new URL(node.endpoint).origin}${signed.path}`,
       headers: signed.headers,
       validateStatus: () => true,
+      maxRedirects: 0,
       timeout: 10000,
+      ...nodeAxiosAgents(node.endpoint),
     });
+    if (response.status < 200 || response.status >= 300) return 0;
     return parseInt(response.headers['content-length'] || '0');
   } catch {
     return 0;

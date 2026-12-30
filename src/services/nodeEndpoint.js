@@ -1,4 +1,7 @@
 import dns from 'node:dns/promises';
+import dnsCallback from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import { config } from '../config.js';
 
@@ -51,6 +54,56 @@ export async function validateNodeEndpoint(endpoint) {
       'add its origin to STORAGE_NODE_PRIVATE_ENDPOINTS if this node is really meant to be internal';
   }
   return null;
+}
+
+// ─── Connect-time guard ───────────────────────────────────────────────────────
+// validateNodeEndpoint only runs when an admin saves a node. A hostname that was
+// public then can later resolve somewhere internal, so every connection to a node
+// repeats the address check on the address it actually connects to.
+
+function guardedLookup(hostname, options, callback) {
+  if (typeof options === 'function') { callback = options; options = {}; }
+  dnsCallback.lookup(hostname, { ...options, all: true }, (err, addresses) => {
+    if (err) return callback(err);
+    const blocked = addresses.find(a => isNonPublicAddress(a.address));
+    if (blocked) {
+      const error = new Error(`storage node host ${hostname} resolves to a non-public address (${blocked.address})`);
+      error.code = 'ENODEPRIVATE';
+      return callback(error);
+    }
+    if (options.all) return callback(null, addresses);
+    return callback(null, addresses[0].address, addresses[0].family);
+  });
+}
+
+const guardedHttpAgent = new http.Agent({ lookup: guardedLookup });
+const guardedHttpsAgent = new https.Agent({ lookup: guardedLookup });
+
+/**
+ * The agent to use for requests to a storage node, or undefined for the default
+ * agent when the origin is allowlisted (the internal MinIO and
+ * STORAGE_NODE_PRIVATE_ENDPOINTS). Throws for an IP-literal host that is not
+ * public, since Node skips the lookup function for those.
+ */
+export function nodeAgent(endpoint) {
+  const url = new URL(endpoint);
+  if (privateAllowlist().has(url.origin)) return undefined;
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(host)) {
+    if (isNonPublicAddress(host)) {
+      const error = new Error(`storage node address ${host} is not public`);
+      error.code = 'ENODEPRIVATE';
+      throw error;
+    }
+    return undefined;
+  }
+  return url.protocol === 'https:' ? guardedHttpsAgent : guardedHttpAgent;
+}
+
+/** axios options that route a node request through the guard. */
+export function nodeAxiosAgents(endpoint) {
+  const agent = nodeAgent(endpoint);
+  return agent ? { httpAgent: agent, httpsAgent: agent } : {};
 }
 
 function privateAllowlist() {

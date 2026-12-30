@@ -1,6 +1,7 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { config } from '../src/config.js';
 import { assertPathInBucket } from '../src/gateway/proxy.js';
-import { validateNodeEndpoint, isNonPublicAddress } from '../src/services/nodeEndpoint.js';
+import { validateNodeEndpoint, isNonPublicAddress, nodeAgent } from '../src/services/nodeEndpoint.js';
 
 describe('assertPathInBucket', () => {
   const ok = p => expect(() => assertPathInBucket(p, 'my-bucket')).not.toThrow();
@@ -35,12 +36,24 @@ describe('assertPathInBucket', () => {
   });
 });
 
-describe('validateNodeEndpoint', () => {
-  const saved = process.env.STORAGE_NODE_PRIVATE_ENDPOINTS;
-  afterEach(() => {
-    if (saved === undefined) delete process.env.STORAGE_NODE_PRIVATE_ENDPOINTS;
-    else process.env.STORAGE_NODE_PRIVATE_ENDPOINTS = saved;
+// Pin the allowlist inputs so local MINIO_INTERNAL_ENDPOINT / STORAGE_NODE_PRIVATE_ENDPOINTS
+// settings can't change the results.
+function isolateEndpointConfig() {
+  const savedEnv = process.env.STORAGE_NODE_PRIVATE_ENDPOINTS;
+  const savedInternal = config.minio.internalEndpoint;
+  beforeEach(() => {
+    delete process.env.STORAGE_NODE_PRIVATE_ENDPOINTS;
+    config.minio.internalEndpoint = 'http://localhost:9000';
   });
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env.STORAGE_NODE_PRIVATE_ENDPOINTS;
+    else process.env.STORAGE_NODE_PRIVATE_ENDPOINTS = savedEnv;
+    config.minio.internalEndpoint = savedInternal;
+  });
+}
+
+describe('validateNodeEndpoint', () => {
+  isolateEndpointConfig();
 
   it('accepts a public https origin', async () => {
     expect(await validateNodeEndpoint('https://93.184.216.34')).toBeNull();
@@ -81,5 +94,34 @@ describe('validateNodeEndpoint', () => {
     expect(isNonPublicAddress('100.64.0.1')).toBe(true);
     expect(isNonPublicAddress('fd00::1')).toBe(true);
     expect(isNonPublicAddress('fe80::1')).toBe(true);
+  });
+});
+
+describe('nodeAgent (connect-time guard)', () => {
+  isolateEndpointConfig();
+  const lookup = (agent, host, options = {}) =>
+    new Promise(resolve => agent.options.lookup(host, options, (err, address) => resolve({ err, address })));
+
+  it('uses the default agent for allowlisted origins', () => {
+    expect(nodeAgent('http://localhost:9000')).toBeUndefined();
+    process.env.STORAGE_NODE_PRIVATE_ENDPOINTS = 'http://10.0.0.5:3900';
+    expect(nodeAgent('http://10.0.0.5:3900')).toBeUndefined();
+  });
+
+  it('refuses non-public IP literals, which skip DNS lookup', () => {
+    for (const e of ['http://127.0.0.1:5001', 'http://[::1]:9000', 'http://169.254.169.254', 'http://[::ffff:7f00:1]:5001']) {
+      expect(() => nodeAgent(e), e).toThrow(/not public/);
+    }
+    expect(nodeAgent('https://93.184.216.34')).toBeUndefined();
+  });
+
+  it('gives hostnames an agent whose lookup refuses non-public addresses', async () => {
+    const agent = nodeAgent('http://localhost:5001'); // not allowlisted: wrong port
+    expect(agent).toBeDefined();
+    const single = await lookup(agent, 'localhost');
+    expect(single.err?.code).toBe('ENODEPRIVATE');
+    const all = await lookup(agent, 'localhost', { all: true });
+    expect(all.err?.code).toBe('ENODEPRIVATE');
+    expect(nodeAgent('https://storage.example.com')).not.toBe(agent); // https gets its own agent
   });
 });

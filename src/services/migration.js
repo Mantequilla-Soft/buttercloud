@@ -1,5 +1,6 @@
 import * as Minio from 'minio';
 import { resolveNodeCredentials } from './nodeCredentials.js';
+import { nodeAgent } from './nodeEndpoint.js';
 
 function makeClient(node) {
   const url = new URL(node.endpoint);
@@ -11,6 +12,7 @@ function makeClient(node) {
     accessKey,
     secretKey,
     region: 'us-east-1', // matches the region every bucket is created with
+    transportAgent: nodeAgent(node.endpoint),
   });
 }
 
