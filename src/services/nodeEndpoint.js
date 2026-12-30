@@ -10,9 +10,8 @@ import { config } from '../config.js';
  *
  * Every bucket request is proxied to its node's endpoint, signed with real
  * storage credentials, so whoever can set an endpoint can make this server
- * send requests anywhere. In Dec 2026 a hijacked admin account pointed a node
- * at the local IPFS API (127.0.0.1:5001) and used it to open tunnels to
- * internal services. So endpoints must be plain http(s) origins, and any that
+ * send requests anywhere, including to services that are only meant to be
+ * reachable locally. So endpoints must be plain http(s) origins, and any that
  * resolve to loopback, private or link-local addresses must be on an explicit
  * allowlist: the default MinIO (config.minio.internalEndpoint) plus any
  * origins in STORAGE_NODE_PRIVATE_ENDPOINTS (comma-separated).

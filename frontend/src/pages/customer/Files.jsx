@@ -205,6 +205,7 @@ export default function Files() {
   const [loadingMore, setLoadingMore] = useState(false);
   const listSeq = useRef(0); // ignores pages that arrive after the folder changed
   const [error, setError] = useState('');
+  const [loadFailed, setLoadFailed] = useState(false); // the listing on screen may be stale
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null); // { current, total, fileName, percent }
   const [prefix, setPrefix] = useState('');
@@ -228,6 +229,7 @@ export default function Files() {
     setLoadingMore(false);
     setNextToken(null); // never reuse the previous listing's token, even if this load fails
     setError('');
+    setLoadFailed(false);
     setNoBucket(false);
     try {
       const result = await listFiles(token, prefix);
@@ -241,6 +243,7 @@ export default function Files() {
         setNoBucket(true);
       } else {
         setError(err.message);
+        setLoadFailed(true);
       }
     } finally {
       if (seq === listSeq.current) setLoading(false);
@@ -387,6 +390,9 @@ export default function Files() {
         {error && (
           <div style={{ padding: '10px 14px', marginBottom: '16px', background: 'oklch(0.72 0.145 25 / .15)', border: '1px solid oklch(0.72 0.145 25 / .4)', borderRadius: '8px', color: 'var(--coral)', fontSize: '13px' }}>
             {error}
+            {loadFailed && (
+              <button className="btn" onClick={loadFiles} disabled={loading} style={{ marginLeft: '12px' }}>Retry</button>
+            )}
           </div>
         )}
 

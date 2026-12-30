@@ -62,7 +62,15 @@ The function is called `proxyToMinIO` for historical reasons. It could as well b
    MINIO_ROOT_PASSWORD=your-secret-key
    ```
 
-4. **Migrate existing buckets** (zero-downtime) via **Admin → Buckets → Migrate**.
+4. **Allowlist the node if it has a private address** (LAN, VPN or localhost). The app refuses to connect to private addresses unless the node's origin is listed in `.env`; the default `MINIO_INTERNAL_ENDPOINT` is always allowed:
+
+   ```env
+   STORAGE_NODE_PRIVATE_ENDPOINTS=http://10.0.0.5:3900
+   ```
+
+   Separate several with commas, then restart the service. **Upgrading from a version without this check?** Add your private nodes before restarting. `node scripts/check-nodes.js` lists any that would be refused, and `update.sh` runs it for you.
+
+5. **Migrate existing buckets** (zero-downtime) via **Admin → Buckets → Migrate**.
 
 No code changes needed for a new node — each one carries its own credentials (or falls back to the global ones above), so two nodes running genuinely different software with different admin accounts can coexist.
 
