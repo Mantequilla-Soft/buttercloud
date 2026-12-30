@@ -50,6 +50,17 @@ export class BucketModel {
     return { items, total };
   }
 
+  // Used when a plan's storage limit changes — quota_bytes is otherwise only set
+  // at bucket creation, so existing buckets would keep the old cap.
+  static async setQuotaForUsers(userIds, quotaBytes) {
+    if (userIds.length === 0) return 0;
+    const result = await buckets().updateMany(
+      { user_id: { $in: userIds }, deleted_at: null },
+      { $set: { quota_bytes: quotaBytes, updated_at: new Date() } }
+    );
+    return result.modifiedCount;
+  }
+
   static async update(bucketId, data) {
     const result = await buckets().findOneAndUpdate(
       { _id: new ObjectId(bucketId) },
@@ -62,6 +73,45 @@ export class BucketModel {
       { returnDocument: 'after' }
     );
     return result;
+  }
+
+  // Adds bytes to usage only if the result stays within quota, in one atomic update,
+  // so concurrent uploads can't each pass a separate read-then-check. The same
+  // update records which upload the bytes belong to, so they can be refunded exactly
+  // once even if the process dies in between. Returns whether they were reserved.
+  static async reserveUsage(bucketId, uploadId, bytes) {
+    const res = await buckets().updateOne(
+      {
+        _id: new ObjectId(bucketId),
+        deleted_at: null,
+        [`reservations.${uploadId}`]: { $exists: false },
+        $expr: { $lte: [{ $add: [{ $ifNull: ['$current_usage_bytes', 0] }, bytes] }, '$quota_bytes'] },
+      },
+      { $inc: { current_usage_bytes: bytes }, $set: { [`reservations.${uploadId}`]: bytes, updated_at: new Date() } }
+    );
+    return res.modifiedCount === 1;
+  }
+
+  // For an object that is already stored: charges it if no reservation did, whatever
+  // the quota says.
+  static async ensureReserved(bucketId, uploadId, bytes) {
+    await buckets().updateOne(
+      { _id: new ObjectId(bucketId), [`reservations.${uploadId}`]: { $exists: false } },
+      { $inc: { current_usage_bytes: bytes }, $set: { [`reservations.${uploadId}`]: bytes, updated_at: new Date() } }
+    );
+  }
+
+  // Gives an upload's reserved bytes back. Does nothing if it holds none.
+  static async refundReservation(bucketId, uploadId, bytes) {
+    await buckets().updateOne(
+      { _id: new ObjectId(bucketId), [`reservations.${uploadId}`]: { $exists: true } },
+      { $inc: { current_usage_bytes: -bytes }, $unset: { [`reservations.${uploadId}`]: '' }, $set: { updated_at: new Date() } }
+    );
+  }
+
+  // Turns a reservation into ordinary usage: the bytes stay counted.
+  static async settleReservation(bucketId, uploadId) {
+    await buckets().updateOne({ _id: new ObjectId(bucketId) }, { $unset: { [`reservations.${uploadId}`]: '' } });
   }
 
   static async incrementUsage(bucketId, bytes) {
