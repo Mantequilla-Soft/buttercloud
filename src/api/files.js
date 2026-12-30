@@ -9,6 +9,7 @@ import {
   startMultipartUpload, uploadMultipartPart, listMultipartParts,
   completeMultipartUpload, abortMultipartUpload,
 } from '../services/files.js';
+import { uploadOutcome, refundUpload, finishStoredUpload, discardUpload } from '../services/multipartUploads.js';
 
 // Chunked uploads: Cloudflare in front of the API caps a single request body at
 // 100 MB, so the dashboard sends anything bigger than one part as a series of
@@ -217,7 +218,7 @@ export async function registerFileRoutes(fastify) {
       }
       // Uploads still in progress count against the quota too, so many parallel
       // inits can't each claim the same free space. Completion re-checks atomically.
-      const pending = await MultipartUploadModel.pendingBytes(bucket._id.toString());
+      const pending = await MultipartUploadModel.pendingBytes(bucket);
       if (size > bucket.quota_bytes - bucket.current_usage_bytes - pending) {
         throw httpError(403, 'QuotaExceeded', 'Storage quota exceeded');
       }
@@ -291,11 +292,35 @@ export async function registerFileRoutes(fastify) {
   // The part list comes from the storage node rather than the client, so a client
   // can't complete with parts missing or claim a size it didn't upload.
   fastify.post('/api/v1/files/multipart/:uploadId/complete', async (request, reply) => {
+    let claimedId = null;
     try {
-      const user = request.user;
-      const upload = await MultipartUploadModel.findForUser(request.params.uploadId, user.id);
-      if (!upload) {
+      const found = await MultipartUploadModel.findForUser(request.params.uploadId, request.user.id);
+      if (!found) {
         return reply.code(404).send({ error: 'upload_not_found', message: 'No such upload in progress' });
+      }
+      const uploadId = found._id.toString();
+      const upload = await MultipartUploadModel.claim(uploadId);
+      if (!upload) {
+        throw httpError(409, 'upload_in_progress', 'This upload is already being completed');
+      }
+      claimedId = uploadId;
+
+      const stored = async () => {
+        await finishStoredUpload(upload);
+        claimedId = null;
+        return reply.code(200).send({ uploaded: [{ filename: upload.key, size: upload.size }] });
+      };
+
+      // An earlier attempt failed: find out what it left behind before trying again.
+      if (upload.assembly_attempted) {
+        const outcome = await uploadOutcome(upload);
+        if (outcome === 'stored') return await stored();
+        await refundUpload(upload);
+        if (outcome === 'gone') {
+          await MultipartUploadModel.delete(uploadId);
+          claimedId = null;
+          return reply.code(404).send({ error: 'upload_not_found', message: 'No such upload in progress' });
+        }
       }
 
       const partCount = partCountFor(upload.size, upload.part_size);
@@ -304,62 +329,60 @@ export async function registerFileRoutes(fastify) {
       const allPresent = parts.length === partCount
         && parts.every((p, i) => p.part === i + 1 && p.size === expectedPartSize(upload, p.part));
       if (!allPresent) {
-        return reply.code(400).send({
-          error: 'incomplete_upload',
-          message: `${parts.length} of ${partCount} parts uploaded`,
-        });
-      }
-
-      const uploadId = upload._id.toString();
-      const bucketId = upload.bucket_id.toString();
-      if (!await MultipartUploadModel.claimForCompletion(uploadId)) {
-        throw httpError(409, 'upload_in_progress', 'This upload is already being completed');
+        throw httpError(400, 'incomplete_upload', `${parts.length} of ${partCount} parts uploaded`);
       }
 
       // Reserve the bytes in one atomic update before assembling, so concurrent
       // completions can't each pass a separate read-then-check of usage.
-      if (!await BucketModel.reserveUsage(bucketId, upload.size)) {
+      if (!await BucketModel.reserveUsage(upload.bucket_id.toString(), uploadId, upload.size)) {
         await abortMultipartUpload(upload.bucket_name, upload.key, upload.upload_id).catch(() => {});
         await MultipartUploadModel.delete(uploadId);
+        claimedId = null;
         throw httpError(403, 'QuotaExceeded', 'Storage quota exceeded');
       }
 
+      await MultipartUploadModel.markAssemblyAttempted(uploadId);
       try {
         await completeMultipartUpload(
           upload.bucket_name, upload.key, upload.upload_id,
           parts.map(p => ({ part: p.part, etag: p.etag }))
         );
       } catch (err) {
-        await BucketModel.incrementUsage(bucketId, -upload.size); // give the reservation back
-        await MultipartUploadModel.releaseClaim(uploadId); // the client may retry
+        // The object may have been stored even though the request failed. If storage
+        // can't say, the reservation stays until a retry, cancel or sweep settles it.
+        const outcome = await uploadOutcome(upload).catch(() => 'unknown');
+        if (outcome === 'stored') return await stored();
+        if (outcome !== 'unknown') await refundUpload(upload);
         throw err;
       }
-      await MultipartUploadModel.delete(uploadId);
-
-      trackUsageAsync(() => UsageMetricModel.incrementUpload(user.id, new Date(), upload.size));
-
-      return reply.code(200).send({ uploaded: [{ filename: upload.key, size: upload.size }] });
+      return await stored();
     } catch (error) {
+      if (claimedId) await MultipartUploadModel.releaseClaim(claimedId).catch(() => {}); // the client may retry
       const statusCode = error.statusCode || 500;
-      return reply.code(statusCode).send({ error: 'upload_failed', message: error.message });
+      const code = error.code === 'incomplete_upload' ? error.code : 'upload_failed';
+      return reply.code(statusCode).send({ error: code, message: error.message });
     }
   });
 
-  // DELETE /api/v1/files/multipart/:uploadId - cancel, freeing any uploaded parts
+  // DELETE /api/v1/files/multipart/:uploadId - cancel, freeing any uploaded parts.
+  // Answers { stored: true } if the file had in fact already been stored.
   fastify.delete('/api/v1/files/multipart/:uploadId', async (request, reply) => {
+    let claimedId = null;
     try {
-      const upload = await MultipartUploadModel.findForUser(request.params.uploadId, request.user.id);
-      if (!upload) {
+      const found = await MultipartUploadModel.findForUser(request.params.uploadId, request.user.id);
+      if (!found) {
         return reply.code(404).send({ error: 'upload_not_found', message: 'No such upload in progress' });
       }
-      try {
-        await abortMultipartUpload(upload.bucket_name, upload.key, upload.upload_id);
-      } catch (err) {
-        if (err.code !== 'NoSuchUpload') throw err;
+      const upload = await MultipartUploadModel.claim(found._id.toString());
+      if (!upload) {
+        throw httpError(409, 'upload_in_progress', 'This upload is being completed');
       }
-      await MultipartUploadModel.delete(upload._id.toString());
-      return reply.code(200).send({ aborted: true });
+      claimedId = upload._id.toString();
+      const outcome = await discardUpload(upload);
+      claimedId = null;
+      return reply.code(200).send(outcome === 'stored' ? { aborted: false, stored: true } : { aborted: true });
     } catch (error) {
+      if (claimedId) await MultipartUploadModel.releaseClaim(claimedId).catch(() => {});
       const statusCode = error.statusCode || 500;
       return reply.code(statusCode).send({ error: 'abort_failed', message: error.message });
     }

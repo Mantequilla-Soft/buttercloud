@@ -1,7 +1,6 @@
 import { connectDB, disconnectDB } from '../src/db/index.js';
 import { QuotaModel } from '../src/db/models/Quota.js';
-import { UserModel } from '../src/db/models/User.js';
-import { BucketModel } from '../src/db/models/Bucket.js';
+import { syncBucketQuotas } from '../src/services/planQuotas.js';
 
 async function setupDatabase() {
   console.log('🔧 Setting up Buttercloud database...\n');
@@ -193,19 +192,17 @@ async function seedQuotas() {
   for (const quotaData of quotas) {
     const existing = await QuotaModel.findByPlan(quotaData.plan);
     if (existing && resetPlans) {
-      await QuotaModel.update(quotaData.plan, quotaData);
-      // Keep existing buckets in step with the plan, as the admin PATCH route does.
-      const userIds = await UserModel.idsByPlan(quotaData.plan);
-      const resized = await BucketModel.setQuotaForUsers(userIds, Math.floor(quotaData.storage_gb * 1024 ** 3));
       const previousGb = existing.limits?.storage_gb;
-      if (previousGb !== quotaData.storage_gb) {
-        await QuotaModel.recordChange(quotaData.plan, {
+      await QuotaModel.update(quotaData.plan, quotaData, {
+        change: previousGb === quotaData.storage_gb ? null : {
           at: new Date(),
           by_user_id: null,
           by_email: 'setup-db --reset-plans',
           changes: { storage_gb: { from: previousGb ?? null, to: quotaData.storage_gb } },
-        });
-      }
+        },
+      });
+      // Keep existing buckets in step with the plan, as the admin PATCH route does.
+      const resized = await syncBucketQuotas(quotaData.plan);
       console.log(`  ↺ Reset ${quotaData.plan} quota plan to seed values (${resized} bucket quotas updated)`);
     } else if (existing) {
       console.log(`  ℹ ${quotaData.plan} quota plan exists (left as-is; --reset-plans to overwrite)`);

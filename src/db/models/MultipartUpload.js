@@ -48,26 +48,56 @@ export class MultipartUploadModel {
     await multipartUploads().updateOne({ _id: new ObjectId(id) }, { $set: { last_activity_at: new Date() } });
   }
 
-  // Bytes declared by this bucket's uploads still in progress.
-  static async pendingBytes(bucketId) {
+  // Bytes declared by this bucket's uploads still in progress. Uploads holding a
+  // reservation (see BucketModel.reserveUsage) are already counted in its usage.
+  static async pendingBytes(bucket) {
+    const reserved = Object.keys(bucket.reservations || {}).map(id => new ObjectId(id));
     const [row] = await multipartUploads().aggregate([
-      { $match: { bucket_id: new ObjectId(bucketId), completing: { $ne: true } } },
+      { $match: { bucket_id: bucket._id, _id: { $nin: reserved } } },
       { $group: { _id: null, total: { $sum: '$size' } } },
     ]).toArray();
     return row ? row.total : 0;
   }
 
-  // Marks an upload as completing, once: a second concurrent complete gets false.
-  static async claimForCompletion(id) {
-    const res = await multipartUploads().updateOne(
+  // Completing, cancelling and sweeping each take this claim first, so only one of
+  // them works on an upload at a time. Returns the current row, or null if another
+  // request holds the claim.
+  static async claim(id) {
+    return multipartUploads().findOneAndUpdate(
       { _id: new ObjectId(id), completing: { $ne: true } },
-      { $set: { completing: true, last_activity_at: new Date() } }
+      { $set: { completing: true, last_activity_at: new Date() } },
+      { returnDocument: 'after' }
     );
-    return res.modifiedCount === 1;
   }
 
-  static async releaseClaim(id) {
-    await multipartUploads().updateOne({ _id: new ObjectId(id) }, { $unset: { completing: '' } });
+  // The sweep's claim: also takes over one left behind by a process that died, but
+  // only if the upload is still idle.
+  static async claimIdle(id, date) {
+    return multipartUploads().findOneAndUpdate(
+      {
+        _id: new ObjectId(id),
+        $or: [
+          { last_activity_at: { $lt: date } },
+          { last_activity_at: { $exists: false }, created_at: { $lt: date } },
+        ],
+      },
+      { $set: { completing: true, last_activity_at: new Date() } },
+      { returnDocument: 'after' }
+    );
+  }
+
+  // `lastActivityAt` puts the idle clock back, so the next sweep retries.
+  static async releaseClaim(id, lastActivityAt) {
+    await multipartUploads().updateOne({ _id: new ObjectId(id) }, {
+      $unset: { completing: '' },
+      ...(lastActivityAt && { $set: { last_activity_at: lastActivityAt } }),
+    });
+  }
+
+  // Set before asking storage to assemble the object: from then on the object may
+  // exist even if the request appeared to fail.
+  static async markAssemblyAttempted(id) {
+    await multipartUploads().updateOne({ _id: new ObjectId(id) }, { $set: { assembly_attempted: true } });
   }
 
   static async delete(id) {

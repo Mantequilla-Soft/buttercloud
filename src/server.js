@@ -21,7 +21,7 @@ import { registerAdminBillingRoutes } from './api/admin/billing.js';
 import { registerAdminPlanRoutes } from './api/admin/plans.js';
 import { registerFileRoutes } from './api/files.js';
 import { reconcileNodeUsage } from './services/reconcile.js';
-import { abortStaleMultipartUploads } from './services/files.js';
+import { abortStaleMultipartUploads } from './services/multipartUploads.js';
 import { generateMonthlyInvoices, previousMonth, markOverdueAndNotify } from './services/billing.js';
 import { checkAndSendQuotaWarnings } from './services/quotaWarnings.js';
 import { pollHivePayments } from './services/hivePayments.js';

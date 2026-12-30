@@ -1,7 +1,6 @@
 import * as Minio from 'minio';
 import { BucketModel } from '../db/models/Bucket.js';
 import { StorageNodeModel } from '../db/models/StorageNode.js';
-import { MultipartUploadModel } from '../db/models/MultipartUpload.js';
 import { config } from '../config.js';
 import { resolveNodeCredentials } from './nodeCredentials.js';
 
@@ -157,28 +156,17 @@ export async function abortMultipartUpload(bucketName, key, uploadId) {
   await client.abortMultipartUpload(bucketName, key, encodeURIComponent(uploadId));
 }
 
-// Parts of an upload that's never completed or aborted (tab closed, laptop slept)
-// and has received no part for a day
-// sit on the storage node taking space without showing up in the bucket listing
-// or anyone's usage. Run periodically from startServer. A record is only dropped
-// once the storage node confirms the upload is gone, so an unreachable node just
-// means it's retried on the next sweep.
-export async function abortStaleMultipartUploads(maxIdleMs = 24 * 60 * 60 * 1000) {
-  const stale = await MultipartUploadModel.listIdleSince(new Date(Date.now() - maxIdleMs));
-  let aborted = 0;
-  for (const upload of stale) {
-    try {
-      await abortMultipartUpload(upload.bucket_name, upload.key, upload.upload_id);
-    } catch (err) {
-      if (err.code !== 'NoSuchUpload') {
-        console.warn(`Failed to abort stale upload ${upload.upload_id}:`, err.message);
-        continue;
-      }
-    }
-    await MultipartUploadModel.delete(upload._id.toString());
-    aborted++;
+// Size and etag of a stored object, or null if storage says there isn't one. Unlike
+// statFile, any other failure throws: "couldn't ask" must not read as "not there".
+export async function findStoredObject(bucketName, key) {
+  const { client } = await getBucketAndNode(bucketName);
+  try {
+    const { size, etag } = await client.statObject(bucketName, key);
+    return { size, etag };
+  } catch (err) {
+    if (err.code === 'NotFound' || err.code === 'NoSuchKey') return null;
+    throw err;
   }
-  return aborted;
 }
 
 export async function statFile(bucketName, key) {

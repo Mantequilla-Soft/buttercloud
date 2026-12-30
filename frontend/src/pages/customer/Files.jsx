@@ -5,7 +5,7 @@ import { NavToggle, NavBackdrop } from '../../components/MobileNav';
 import { useAuth } from '../../hooks/useAuth';
 import { listFiles, uploadFile, downloadFile, deleteFile } from '../../api/files';
 import { formatBytes, getFileType } from '../../utils/format';
-import { getSharedFiles, clearSharedFiles } from '../../utils/sharedFiles';
+import { getSharedFiles, removeSharedFiles } from '../../utils/sharedFiles';
 import { I } from '../../components/Icons';
 import { useModalFocus, MOBILE_QUERY } from '../../hooks/useModalFocus';
 
@@ -219,7 +219,7 @@ function NewFolderModal({ prefix, onConfirm, onCancel }) {
 // ─── Main Files Page ─────────────────────────────────────────────────────────
 
 export default function Files() {
-  const { token } = useAuth();
+  const { token, user } = useAuth();
   const [files, setFiles] = useState([]);
   const [folders, setFolders] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -230,16 +230,24 @@ export default function Files() {
   const [selectedFile, setSelectedFile] = useState(null);
   const [noBucket, setNoBucket] = useState(false);
   const [showNewFolder, setShowNewFolder] = useState(false);
-  const [sharedFiles, setSharedFiles] = useState([]);
+  const [sharedFiles, setSharedFiles] = useState([]); // [{ key, file }]
+  const [shareFailed, setShareFailed] = useState(
+    () => new URLSearchParams(window.location.search).get('shared') === 'failed'
+  );
   const fileInputRef = useRef();
 
   // Files shared into the installed app from another app (see public/sw.js)
   useEffect(() => {
-    getSharedFiles().then(setSharedFiles);
-    if (window.location.search.includes('shared=')) {
+    if (new URLSearchParams(window.location.search).has('shared')) {
       window.history.replaceState(null, '', window.location.pathname);
     }
   }, []);
+
+  useEffect(() => {
+    let current = true;
+    getSharedFiles(user?.id).then(found => { if (current) setSharedFiles(found); });
+    return () => { current = false; };
+  }, [user?.id]);
 
   useEffect(() => {
     if (!token) return;
@@ -273,21 +281,26 @@ export default function Files() {
   }
 
   async function uploadShared() {
-    const ok = await uploadFiles(sharedFiles);
-    if (ok) {
-      await clearSharedFiles();
-      setSharedFiles([]);
-    }
+    // Each file leaves the inbox as soon as it's uploaded, so retrying after a
+    // failure sends only the ones that are left.
+    await uploadFiles(sharedFiles.map(s => s.file), async i => {
+      const { key } = sharedFiles[i];
+      setSharedFiles(list => list.filter(s => s.key !== key));
+      await removeSharedFiles([key]);
+    });
+    setSharedFiles(await getSharedFiles(user?.id)); // plus anything shared meanwhile
   }
 
   async function discardShared() {
-    await clearSharedFiles();
-    setSharedFiles([]);
+    try {
+      await removeSharedFiles(sharedFiles.map(s => s.key));
+      setSharedFiles([]);
+    } catch {
+      setError('Could not discard the shared files. Please try again.');
+    }
   }
 
-  // Returns true when every file uploaded.
-  async function uploadFiles(picked) {
-    let ok = false;
+  async function uploadFiles(picked, onUploaded) {
     setUploading(true);
     setError('');
     try {
@@ -297,8 +310,8 @@ export default function Files() {
         await uploadFile(token, file, prefix, percent => {
           setUploadProgress(p => (p ? { ...p, percent } : p));
         });
+        await onUploaded?.(i);
       }
-      ok = true;
       await loadFiles();
     } catch (err) {
       setError(err.message);
@@ -306,7 +319,6 @@ export default function Files() {
       setUploading(false);
       setUploadProgress(null);
     }
-    return ok;
   }
 
   async function handleDelete(key) {
@@ -413,17 +425,26 @@ export default function Files() {
           </div>
         )}
 
+        {shareFailed && (
+          <div className="share-banner" role="alert">
+            <div className="share-banner-text">
+              The files you shared couldn't be saved on this device, so nothing was added. Free up some space and share them again, or use Upload.
+            </div>
+            <button className="btn ghost" onClick={() => setShareFailed(false)}>Dismiss</button>
+          </div>
+        )}
+
         {sharedFiles.length > 0 && !uploading && (
           <div className="share-banner">
             <div className="share-banner-text">
               <div style={{ fontWeight: 500, color: 'var(--fg)' }}>
                 {sharedFiles.length === 1 ? '1 file' : `${sharedFiles.length} files`} shared to Butter Cloud
                 <span className="mono" style={{ color: 'var(--fg-2)', fontWeight: 400, marginLeft: '8px', fontSize: '12px' }}>
-                  {formatBytes(sharedFiles.reduce((n, f) => n + f.size, 0))}
+                  {formatBytes(sharedFiles.reduce((n, s) => n + s.file.size, 0))}
                 </span>
               </div>
               <div className="share-banner-names">
-                {sharedFiles.map(f => f.name).join(', ')}
+                {sharedFiles.map(s => s.file.name).join(', ')}
               </div>
             </div>
             <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>

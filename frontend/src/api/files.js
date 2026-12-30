@@ -138,8 +138,10 @@ async function uploadMultipart(token, file, prefix, report) {
     return await xhrRequest({ method: 'POST', url: `${base}/complete`, token });
   } catch (err) {
     // Best-effort: frees the parts already stored. The server sweeps anything
-    // this misses (e.g. the tab closing) after a day.
-    xhrRequest({ method: 'DELETE', url: base, token }).catch(() => {});
+    // this misses (e.g. the tab closing) after a day. If only the reply to
+    // "complete" was lost, the server says the file is stored: that's a success.
+    const cancelled = await xhrRequest({ method: 'DELETE', url: base, token }).catch(() => null);
+    if (cancelled?.stored) return cancelled;
     throw err;
   }
 }

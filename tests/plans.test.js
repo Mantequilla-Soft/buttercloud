@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest';
 import { createServer } from '../src/server.js';
 import { UserModel } from '../src/db/models/User.js';
 import { BucketModel } from '../src/db/models/Bucket.js';
@@ -186,6 +186,22 @@ describe('PATCH /api/v1/admin/plans/:plan', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().change_history).toHaveLength(0); // nothing changed on the plan itself
     expect((await BucketModel.findById(b._id.toString())).quota_bytes).toBe(Math.floor(current * 1024 ** 3));
+  });
+
+  it('leaves buckets on the newest limit when another edit lands during the resize', async () => {
+    await seedStarter();
+    const { auth } = await createUser({ email: 'admin@example.com', is_admin: true });
+    const { user } = await createUser({ email: 'a@example.com', plan: 'starter' });
+    const b = await BucketModel.create({ user_id: user._id.toString(), bucket_name: 'raced', node_id: new ObjectId().toString(), quota_bytes: 1 });
+
+    const original = BucketModel.setQuotaForUsers;
+    const spy = vi.spyOn(BucketModel, 'setQuotaForUsers').mockImplementationOnce(async (...args) => {
+      await QuotaModel.update('starter', { storage_gb: 300 }); // the other admin
+      return original.apply(BucketModel, args);
+    });
+    expect((await patchPlan('starter', { storage_gb: 200 }, auth)).statusCode).toBe(200);
+    spy.mockRestore();
+    expect((await BucketModel.findById(b._id.toString())).quota_bytes).toBe(300 * 1024 ** 3);
   });
 
   it('returns 404 for an unknown plan', async () => {

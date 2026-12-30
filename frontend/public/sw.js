@@ -5,8 +5,11 @@
 // would undo that. Its only jobs are making the app installable and receiving
 // files shared to it from other apps (Web Share Target, Android).
 
+// Must match src/utils/sharedFiles.js, which reads what this writes.
 const DB_NAME = 'buttercloud-share';
-const STORE = 'pending';
+const DB_VERSION = 2;
+const STORE = 'pending'; // { file, owner }
+const META = 'meta';     // 'owner' → id of the account signed in on this device
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
@@ -24,16 +27,21 @@ async function receiveShare(request) {
     const form = await request.formData();
     const files = form.getAll('files').filter(f => f instanceof File && f.size >= 0);
     if (files.length) await savePending(files);
+    return Response.redirect('/files?shared=1', 303);
   } catch {
-    // Fall through to the Files page; it simply won't find anything pending.
+    // Device storage full, unreadable form…: the Files page tells the user.
+    return Response.redirect('/files?shared=failed', 303);
   }
-  return Response.redirect('/files?shared=1', 303);
 }
 
 function openDb() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(STORE, { autoIncrement: true });
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const names = req.result.objectStoreNames;
+      if (!names.contains(STORE)) req.result.createObjectStore(STORE, { autoIncrement: true });
+      if (!names.contains(META)) req.result.createObjectStore(META);
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
@@ -41,12 +49,18 @@ function openDb() {
 
 async function savePending(files) {
   const db = await openDb();
-  await new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite');
-    const store = tx.objectStore(STORE);
-    for (const file of files) store.add(file);
-    tx.oncomplete = resolve;
-    tx.onerror = () => reject(tx.error);
-  });
-  db.close();
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE, META], 'readwrite');
+      const ownerReq = tx.objectStore(META).get('owner');
+      ownerReq.onsuccess = () => {
+        for (const file of files) tx.objectStore(STORE).add({ file, owner: ownerReq.result ?? null });
+      };
+      tx.oncomplete = resolve;
+      // A full disk aborts the transaction without an error event on it.
+      tx.onabort = tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
 }

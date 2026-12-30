@@ -959,7 +959,8 @@ button { font-family: inherit; }
   /* Fixed-column data tables scroll sideways instead of crushing */
   .files.table-wide { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   /* only the grid rows (header + data), not loading/empty messages */
-  .files.table-wide > [style*="grid-template-columns"] { min-width: 680px; }
+  .files.table-wide > [style*="grid-template-columns"],
+  .files.table-wide > .table-row { min-width: 680px; }
 
   /* Misc page layouts */
   .split-side { grid-template-columns: minmax(0, 1fr) !important; } /* lets wide tables scroll inside */

@@ -1,7 +1,7 @@
 import { requireAdmin } from '../../middleware/adminAuth.js';
 import { QuotaModel, FIELD_PATHS } from '../../db/models/Quota.js';
 import { UserModel } from '../../db/models/User.js';
-import { BucketModel } from '../../db/models/Bucket.js';
+import { syncBucketQuotas } from '../../services/planQuotas.js';
 
 // All monetary values are cents. Per-unit overage rates may be fractional cents
 // (e.g. 0.7 = $0.007/GB = $7/TB) — billing rounds the final line item, not the rate.
@@ -94,12 +94,9 @@ export async function registerAdminPlanRoutes(fastify) {
 
       if (Object.keys(changes).length > 0) {
         const admin = await UserModel.findById(request.user.id);
-        await QuotaModel.update(plan, body, { updatedBy: request.user.id });
-        await QuotaModel.recordChange(plan, {
-          at: new Date(),
-          by_user_id: request.user.id,
-          by_email: admin?.email || null,
-          changes,
+        await QuotaModel.update(plan, body, {
+          updatedBy: request.user.id,
+          change: { at: new Date(), by_user_id: request.user.id, by_email: admin?.email || null, changes },
         });
       }
 
@@ -109,8 +106,7 @@ export async function registerAdminPlanRoutes(fastify) {
       // fields, so ordinary saves don't trigger this.
       let bucketsUpdated = 0;
       if (Object.hasOwn(body, 'storage_gb')) {
-        const userIds = await UserModel.idsByPlan(plan);
-        bucketsUpdated = await BucketModel.setQuotaForUsers(userIds, Math.floor(body.storage_gb * 1024 ** 3));
+        bucketsUpdated = await syncBucketQuotas(plan);
       }
 
       const [updated, counts] = await Promise.all([QuotaModel.findByPlan(plan), UserModel.countByPlan()]);

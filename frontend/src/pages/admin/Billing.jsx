@@ -192,7 +192,7 @@ export default function AdminBilling() {
           const hbdAmount = (inv.total_usd / 100).toFixed(3);
           const showPaymentHint = inv.status === 'pending' && paymentConfig?.hive_account;
           return (
-            <div key={inv.id} style={{ borderBottom: '1px solid var(--line-soft)' }}>
+            <div key={inv.id} className="table-row" style={{ borderBottom: '1px solid var(--line-soft)' }}>
               <div style={{ display: 'grid', gridTemplateColumns: '80px 1fr 80px 80px 90px 230px', gap: '10px', padding: '12px 16px', alignItems: 'center' }}>
                 <div className="mono" style={{ fontSize: '12px', color: 'var(--fg-1)' }}>{inv.month}</div>
                 <div>

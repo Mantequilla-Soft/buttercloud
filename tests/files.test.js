@@ -41,16 +41,27 @@ vi.mock('../src/services/files.js', async (importOriginal) => {
       fakeParts.get(uploadId).set(partNumber, data.length);
       return `etag-${partNumber}`;
     }),
-    listMultipartParts: vi.fn(async (bucketName, key, uploadId) =>
-      [...(fakeParts.get(uploadId) || new Map())].map(([part, size]) => ({ part, size, etag: `etag-${part}` }))
-    ),
-    completeMultipartUpload: vi.fn(async () => {}),
-    abortMultipartUpload: vi.fn(async (bucketName, key, uploadId) => { fakeParts.delete(uploadId); }),
+    listMultipartParts: vi.fn(async (bucketName, key, uploadId) => {
+      if (!fakeParts.has(uploadId)) throw noSuchUpload();
+      return [...fakeParts.get(uploadId)].map(([part, size]) => ({ part, size, etag: `etag-${part}` }));
+    }),
+    completeMultipartUpload: vi.fn(async (bucketName, key, uploadId) => fakeAssemble(key, uploadId)),
+    abortMultipartUpload: vi.fn(async (bucketName, key, uploadId) => {
+      if (!fakeParts.delete(uploadId)) throw noSuchUpload();
+    }),
+    findStoredObject: vi.fn(async (bucketName, key) => fakeObjects.get(key) || null),
   };
 });
 
 let fakeUploadSeq = 0;
 const fakeParts = new Map();
+const fakeObjects = new Map();
+const noSuchUpload = () => Object.assign(new Error('no such upload'), { code: 'NoSuchUpload' });
+function fakeAssemble(key, uploadId) {
+  const sizes = [...fakeParts.get(uploadId).values()];
+  fakeObjects.set(key, { size: sizes.reduce((a, b) => a + b, 0), etag: `"abc-${sizes.length}"` });
+  fakeParts.delete(uploadId);
+}
 
 const {
   uploadFile: mockUploadFile,
@@ -58,8 +69,10 @@ const {
   uploadMultipartPart: mockUploadPart,
   completeMultipartUpload: mockComplete,
   abortMultipartUpload: mockAbort,
+  findStoredObject: mockFindObject,
 } = await import('../src/services/files.js');
 const { MULTIPART_PART_SIZE } = await import('../src/api/files.js');
+const { abortStaleMultipartUploads } = await import('../src/services/multipartUploads.js');
 const { MultipartUploadModel } = await import('../src/db/models/MultipartUpload.js');
 
 let app;
@@ -380,5 +393,110 @@ describe('/api/v1/files/multipart', () => {
     const idle = await MultipartUploadModel.listIdleSince(new Date(Date.now() - 24 * 60 * 60 * 1000));
     expect(idle.map(u => u._id.toString())).toEqual([uploadId]);
     expect(await MultipartUploadModel.findForUser(uploadId, id)).not.toBeNull();
+  });
+
+  // ── failed completions: refund only what storage confirms wasn't stored ──
+
+  async function readyUpload() {
+    fakeObjects.clear();
+    const { token, id } = await setupUserWithQuota(1);
+    const { uploadId } = (await initRequest(token, 15)).json();
+    await partRequest(token, uploadId, 1, 15);
+    const usage = async () => (await BucketModel.findByUserId(id)).current_usage_bytes;
+    const cancel = () => app.inject({
+      method: 'DELETE',
+      url: `/api/v1/files/multipart/${uploadId}`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const makeIdle = () => getDB().collection('multipart_uploads').updateOne(
+      { _id: new ObjectId(uploadId) },
+      { $set: { last_activity_at: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000) } }
+    );
+    return { token, id, uploadId, usage, cancel, makeIdle };
+  }
+
+  const assembleThenFail = async (bucketName, key, uploadId) => {
+    fakeAssemble(key, uploadId);
+    throw new Error('connection reset');
+  };
+
+  it('keeps the charge and reports success when the object was stored but the reply was lost', async () => {
+    const { token, id, uploadId, usage } = await readyUpload();
+    mockComplete.mockImplementationOnce(assembleThenFail);
+
+    expect((await completeRequest(token, uploadId)).statusCode).toBe(200);
+    expect(await usage()).toBe(15);
+    expect(await MultipartUploadModel.findForUser(uploadId, id)).toBeNull();
+    expect((await BucketModel.findByUserId(id)).reservations).toEqual({});
+  });
+
+  it('keeps the charge while storage is unreachable, then settles it on retry without charging twice', async () => {
+    const { token, uploadId, usage } = await readyUpload();
+    mockComplete.mockImplementationOnce(assembleThenFail);
+    mockFindObject.mockRejectedValueOnce(new Error('node down'));
+
+    expect((await completeRequest(token, uploadId)).statusCode).toBe(500);
+    expect(await usage()).toBe(15);
+
+    expect((await completeRequest(token, uploadId)).statusCode).toBe(200);
+    expect(await usage()).toBe(15);
+  });
+
+  it('tells a client that cancels after a lost reply that the file is stored', async () => {
+    const { token, uploadId, usage, cancel } = await readyUpload();
+    mockComplete.mockImplementationOnce(assembleThenFail);
+    mockFindObject.mockRejectedValueOnce(new Error('node down'));
+    await completeRequest(token, uploadId);
+
+    expect((await cancel()).json()).toEqual({ aborted: false, stored: true });
+    expect(await usage()).toBe(15);
+  });
+
+  it('does not mistake an older file at the same key for the upload', async () => {
+    const { token, uploadId, usage } = await readyUpload();
+    fakeObjects.set('big.bin', { size: 15, etag: '"plain"' });
+    mockComplete.mockImplementationOnce(async (b, k, up) => { fakeParts.delete(up); throw new Error('lost'); });
+
+    expect((await completeRequest(token, uploadId)).statusCode).toBe(500);
+    expect(await usage()).toBe(0);
+  });
+
+  it('refuses to cancel an upload that is being completed', async () => {
+    const { uploadId, cancel } = await readyUpload();
+    await MultipartUploadModel.claim(uploadId);
+    expect((await cancel()).statusCode).toBe(409);
+  });
+
+  it('sweeps up a reservation left by a process that died before assembling', async () => {
+    const { id, uploadId, usage, makeIdle } = await readyUpload();
+    const bucket = await BucketModel.findByUserId(id);
+    await MultipartUploadModel.claim(uploadId);
+    await BucketModel.reserveUsage(bucket._id.toString(), uploadId, 15);
+    expect(await usage()).toBe(15);
+
+    expect(await abortStaleMultipartUploads()).toBe(0); // not idle yet
+    await makeIdle();
+    expect(await abortStaleMultipartUploads()).toBe(1);
+    expect(await usage()).toBe(0);
+    expect(await abortStaleMultipartUploads()).toBe(0);
+    expect(await usage()).toBe(0);
+  });
+
+  it('keeps the charge when the process died after assembling, and retries if storage is down', async () => {
+    const { id, uploadId, usage, makeIdle } = await readyUpload();
+    const bucket = await BucketModel.findByUserId(id);
+    const { upload_id } = await MultipartUploadModel.claim(uploadId);
+    await BucketModel.reserveUsage(bucket._id.toString(), uploadId, 15);
+    await MultipartUploadModel.markAssemblyAttempted(uploadId);
+    fakeAssemble('big.bin', upload_id);
+    await makeIdle();
+
+    mockFindObject.mockRejectedValueOnce(new Error('node down'));
+    expect(await abortStaleMultipartUploads()).toBe(0);
+    expect(await MultipartUploadModel.findForUser(uploadId, id)).not.toBeNull();
+
+    await abortStaleMultipartUploads(); // still counts as idle, so it's retried
+    expect(await MultipartUploadModel.findForUser(uploadId, id)).toBeNull();
+    expect(await usage()).toBe(15);
   });
 });
