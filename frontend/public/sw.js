@@ -24,9 +24,12 @@ self.addEventListener('fetch', event => {
 
 async function receiveShare(request) {
   try {
+    // Read first: whoever is signed in now is who shared, even if that changes
+    // while a large form is still being parsed.
+    const owner = await readOwner();
     const form = await request.formData();
     const files = form.getAll('files').filter(f => f instanceof File && f.size >= 0);
-    if (files.length) await savePending(files);
+    if (files.length) await savePending(files, owner);
     return Response.redirect('/files?shared=1', 303);
   } catch {
     // Device storage full, unreadable form…: the Files page tells the user.
@@ -47,15 +50,25 @@ function openDb() {
   });
 }
 
-async function savePending(files) {
+async function readOwner() {
+  const db = await openDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const req = db.transaction(META, 'readonly').objectStore(META).get('owner');
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function savePending(files, owner) {
   const db = await openDb();
   try {
     await new Promise((resolve, reject) => {
-      const tx = db.transaction([STORE, META], 'readwrite');
-      const ownerReq = tx.objectStore(META).get('owner');
-      ownerReq.onsuccess = () => {
-        for (const file of files) tx.objectStore(STORE).add({ file, owner: ownerReq.result ?? null });
-      };
+      const tx = db.transaction(STORE, 'readwrite');
+      for (const file of files) tx.objectStore(STORE).add({ file, owner });
       tx.oncomplete = resolve;
       // A full disk aborts the transaction without an error event on it.
       tx.onabort = tx.onerror = () => reject(tx.error);

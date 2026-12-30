@@ -81,23 +81,31 @@ export async function registerAdminPlanRoutes(fastify) {
         }
       }
 
-      const existing = await QuotaModel.findByPlan(plan);
-      if (!existing) {
-        return reply.code(404).send({ error: 'not_found', message: `No quota plan found for "${plan}"` });
-      }
+      // The history records what each value was changed from, so the save only goes
+      // through if those values still hold; if another edit got in first, start over.
+      let saved = false;
+      for (let attempt = 0; !saved && attempt < 5; attempt++) {
+        const existing = await QuotaModel.findByPlan(plan);
+        if (!existing) {
+          return reply.code(404).send({ error: 'not_found', message: `No quota plan found for "${plan}"` });
+        }
 
-      const changes = {};
-      for (const [key, value] of Object.entries(body)) {
-        const from = getPath(existing, FIELD_PATHS[key]);
-        if (from !== value) changes[key] = { from: from ?? null, to: value };
-      }
+        const changes = {};
+        for (const [key, value] of Object.entries(body)) {
+          const from = getPath(existing, FIELD_PATHS[key]);
+          if (from !== value) changes[key] = { from: from ?? null, to: value };
+        }
+        if (Object.keys(changes).length === 0) break;
 
-      if (Object.keys(changes).length > 0) {
         const admin = await UserModel.findById(request.user.id);
-        await QuotaModel.update(plan, body, {
+        saved = Boolean(await QuotaModel.update(plan, Object.fromEntries(Object.keys(changes).map(k => [k, body[k]])), {
           updatedBy: request.user.id,
           change: { at: new Date(), by_user_id: request.user.id, by_email: admin?.email || null, changes },
-        });
+          ifCurrent: Object.fromEntries(Object.entries(changes).map(([k, c]) => [k, c.from])),
+        }));
+        if (!saved && attempt === 4) {
+          return reply.code(409).send({ error: 'conflict', message: 'This plan is being edited by someone else. Please try again.' });
+        }
       }
 
       // Resize buckets whenever storage_gb is sent, even if the plan already holds

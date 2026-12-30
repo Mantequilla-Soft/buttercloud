@@ -461,6 +461,16 @@ describe('/api/v1/files/multipart', () => {
     expect(await usage()).toBe(0);
   });
 
+  it('completes on retry if the attempt was interrupted right after reserving', async () => {
+    const { token, uploadId, usage } = await readyUpload();
+    const spy = vi.spyOn(MultipartUploadModel, 'markAssemblyAttempted').mockRejectedValueOnce(new Error('db down'));
+    expect((await completeRequest(token, uploadId)).statusCode).toBe(500);
+    spy.mockRestore();
+
+    expect((await completeRequest(token, uploadId)).statusCode).toBe(200);
+    expect(await usage()).toBe(15);
+  });
+
   it('refuses to cancel an upload that is being completed', async () => {
     const { uploadId, cancel } = await readyUpload();
     await MultipartUploadModel.claim(uploadId);

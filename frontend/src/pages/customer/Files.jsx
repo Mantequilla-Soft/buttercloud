@@ -231,6 +231,7 @@ export default function Files() {
   const [noBucket, setNoBucket] = useState(false);
   const [showNewFolder, setShowNewFolder] = useState(false);
   const [sharedFiles, setSharedFiles] = useState([]); // [{ key, file }]
+  const uploadedShares = useRef(new Set()); // keys uploaded but not yet removed from the inbox
   const [shareFailed, setShareFailed] = useState(
     () => new URLSearchParams(window.location.search).get('shared') === 'failed'
   );
@@ -285,10 +286,26 @@ export default function Files() {
     // failure sends only the ones that are left.
     await uploadFiles(sharedFiles.map(s => s.file), async i => {
       const { key } = sharedFiles[i];
+      uploadedShares.current.add(key);
       setSharedFiles(list => list.filter(s => s.key !== key));
-      await removeSharedFiles([key]);
+      await forgetUploadedShares();
     });
-    setSharedFiles(await getSharedFiles(user?.id)); // plus anything shared meanwhile
+    await forgetUploadedShares();
+    const waiting = await getSharedFiles(user?.id); // includes anything shared meanwhile
+    setSharedFiles(waiting.filter(s => !uploadedShares.current.has(s.key)));
+  }
+
+  // A failure here isn't an upload failure: the key stays in uploadedShares, which
+  // keeps the file from being offered again, and removal is retried next time.
+  async function forgetUploadedShares() {
+    const keys = [...uploadedShares.current];
+    if (!keys.length) return;
+    try {
+      await removeSharedFiles(keys);
+      keys.forEach(k => uploadedShares.current.delete(k));
+    } catch (err) {
+      console.warn('Could not remove uploaded files from the share inbox:', err);
+    }
   }
 
   async function discardShared() {

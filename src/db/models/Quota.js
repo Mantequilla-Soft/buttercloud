@@ -62,8 +62,9 @@ export class QuotaModel {
   // (e.g. a pricing-only edit wiping the plan's limits).
   // `change` is appended to the plan's change log in the same write, so an edit can't
   // be saved without its history (most recent last, capped so the document can't
-  // grow without bound).
-  static async update(plan, data, { updatedBy = null, change = null } = {}) {
+  // grow without bound). `ifCurrent` maps fields to the values they must still have;
+  // if another edit changed one, nothing is written and this returns null.
+  static async update(plan, data, { updatedBy = null, change = null, ifCurrent = {} } = {}) {
     const $set = {};
     for (const [key, path] of Object.entries(FIELD_PATHS)) {
       if (data[key] !== undefined) $set[path] = data[key];
@@ -76,7 +77,10 @@ export class QuotaModel {
     const update = { $set };
     if (change) update.$push = { change_history: { $each: [change], $slice: -100 } };
 
-    return quotas().findOneAndUpdate({ plan }, update, { returnDocument: 'after' });
+    const filter = { plan };
+    for (const [key, value] of Object.entries(ifCurrent)) filter[FIELD_PATHS[key]] = value; // null also matches a missing field
+
+    return quotas().findOneAndUpdate(filter, update, { returnDocument: 'after' });
   }
 
   static async deactivate(plan) {

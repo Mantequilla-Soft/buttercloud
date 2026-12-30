@@ -315,13 +315,17 @@ export async function registerFileRoutes(fastify) {
       if (upload.assembly_attempted) {
         const outcome = await uploadOutcome(upload);
         if (outcome === 'stored') return await stored();
-        await refundUpload(upload);
         if (outcome === 'gone') {
+          await refundUpload(upload);
           await MultipartUploadModel.delete(uploadId);
           claimedId = null;
           return reply.code(404).send({ error: 'upload_not_found', message: 'No such upload in progress' });
         }
       }
+
+      // Nothing is stored, so drop any reservation an interrupted attempt left behind;
+      // it would make the one below fail. Does nothing on a first attempt.
+      await refundUpload(upload);
 
       const partCount = partCountFor(upload.size, upload.part_size);
       const parts = (await listMultipartParts(upload.bucket_name, upload.key, upload.upload_id))

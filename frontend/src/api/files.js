@@ -24,13 +24,15 @@ export async function listFiles(token, prefix = '') {
 const MULTIPART_THRESHOLD = 16 * 1024 * 1024;
 const PART_CONCURRENCY = 4;
 const PART_RETRIES = 3;
+const CANCEL_TIMEOUT_MS = 15_000; // the upload's own error waits on this
 
 // XMLHttpRequest, not fetch — fetch has no upload progress event in any browser
 // that matters here; xhr.upload.onprogress is the only reliable way to get it.
-function xhrRequest({ method, url, token, body, contentType, onUploadProgress }) {
+function xhrRequest({ method, url, token, body, contentType, onUploadProgress, timeout = 0 }) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open(method, url);
+    xhr.timeout = timeout; // 0: none
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     if (contentType) xhr.setRequestHeader('Content-Type', contentType);
 
@@ -53,6 +55,7 @@ function xhrRequest({ method, url, token, body, contentType, onUploadProgress })
     };
 
     xhr.onerror = () => reject(new Error('Upload failed (network error)'));
+    xhr.ontimeout = () => reject(new Error('Upload failed (timed out)'));
 
     xhr.send(body);
   });
@@ -140,7 +143,7 @@ async function uploadMultipart(token, file, prefix, report) {
     // Best-effort: frees the parts already stored. The server sweeps anything
     // this misses (e.g. the tab closing) after a day. If only the reply to
     // "complete" was lost, the server says the file is stored: that's a success.
-    const cancelled = await xhrRequest({ method: 'DELETE', url: base, token }).catch(() => null);
+    const cancelled = await xhrRequest({ method: 'DELETE', url: base, token, timeout: CANCEL_TIMEOUT_MS }).catch(() => null);
     if (cancelled?.stored) return cancelled;
     throw err;
   }

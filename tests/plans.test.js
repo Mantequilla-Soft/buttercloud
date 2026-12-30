@@ -204,6 +204,23 @@ describe('PATCH /api/v1/admin/plans/:plan', () => {
     expect((await BucketModel.findById(b._id.toString())).quota_bytes).toBe(300 * 1024 ** 3);
   });
 
+  it('records what each value really changed from when two edits overlap', async () => {
+    await seedStarter();
+    const { auth } = await createUser({ email: 'admin@example.com', is_admin: true });
+
+    const original = QuotaModel.update;
+    const spy = vi.spyOn(QuotaModel, 'update').mockImplementationOnce(async (...args) => {
+      await original.call(QuotaModel, 'starter', { base_monthly_usd: 500 }); // the other admin, just before
+      return original.apply(QuotaModel, args);
+    });
+    const res = await patchPlan('starter', { base_monthly_usd: 400 }, auth);
+    spy.mockRestore();
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json().pricing.base_monthly_usd).toBe(400);
+    expect(res.json().change_history.map(h => h.changes.base_monthly_usd)).toEqual([{ from: 500, to: 400 }]);
+  });
+
   it('returns 404 for an unknown plan', async () => {
     const { auth } = await createUser({ email: 'admin@example.com', is_admin: true });
     const res = await patchPlan('platinum', { base_monthly_usd: 100 }, auth);
