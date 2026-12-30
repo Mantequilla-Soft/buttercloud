@@ -201,6 +201,9 @@ export default function Files() {
   const [files, setFiles] = useState([]);
   const [folders, setFolders] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [nextToken, setNextToken] = useState(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const listSeq = useRef(0); // ignores pages that arrive after the folder changed
   const [error, setError] = useState('');
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null); // { current, total, fileName, percent }
@@ -216,21 +219,44 @@ export default function Files() {
   }, [token, prefix]);
 
   async function loadFiles() {
+    const seq = ++listSeq.current;
     setLoading(true);
+    setLoadingMore(false);
     setError('');
     setNoBucket(false);
     try {
       const result = await listFiles(token, prefix);
+      if (seq !== listSeq.current) return;
       setFiles(result.files);
       setFolders(result.folders);
+      setNextToken(result.next_token || null);
     } catch (err) {
+      if (seq !== listSeq.current) return;
       if (err.code === 'bucket_not_found') {
         setNoBucket(true);
       } else {
         setError(err.message);
       }
     } finally {
-      setLoading(false);
+      if (seq === listSeq.current) setLoading(false);
+    }
+  }
+
+  async function loadMore() {
+    if (!nextToken || loadingMore) return;
+    const seq = listSeq.current;
+    setLoadingMore(true);
+    setError('');
+    try {
+      const result = await listFiles(token, prefix, nextToken);
+      if (seq !== listSeq.current) return;
+      setFiles(f => [...f, ...result.files]);
+      setFolders(f => [...f, ...result.folders]);
+      setNextToken(result.next_token || null);
+    } catch (err) {
+      if (seq === listSeq.current) setError(err.message);
+    } finally {
+      if (seq === listSeq.current) setLoadingMore(false);
     }
   }
 
@@ -445,7 +471,15 @@ export default function Files() {
               </div>
             ))}
 
-            {files.length === 0 && folders.length === 0 && (
+            {nextToken && (
+              <div style={{ padding: '16px', textAlign: 'center' }}>
+                <button className="btn" onClick={loadMore} disabled={loadingMore}>
+                  {loadingMore ? 'Loading…' : 'Load more'}
+                </button>
+              </div>
+            )}
+
+            {files.length === 0 && folders.length === 0 && !nextToken && (
               <div style={{ padding: '48px', textAlign: 'center', color: 'var(--fg-2)' }}>
                 <div style={{ marginBottom: '8px' }}>{I.bucket({ size: 32 })}</div>
                 <div style={{ fontWeight: 500, marginBottom: '4px', color: 'var(--fg-1)' }}>Empty bucket</div>

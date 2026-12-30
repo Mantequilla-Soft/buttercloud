@@ -1,7 +1,9 @@
 // File browser API client
-export async function listFiles(token, prefix = '') {
+// One page of a folder. Pass the previous page's next_token to get the next one.
+export async function listFiles(token, prefix = '', pageToken = '') {
   const query = new URLSearchParams();
   if (prefix) query.append('prefix', prefix);
+  if (pageToken) query.append('token', pageToken);
 
   const response = await fetch(`/api/v1/files?${query}`, {
     headers: { Authorization: `Bearer ${token}` },
@@ -14,7 +16,7 @@ export async function listFiles(token, prefix = '') {
     throw err;
   }
 
-  return data; // { files: [...], folders: [...] }
+  return data; // { files: [...], folders: [...], next_token: string | null }
 }
 
 // XMLHttpRequest, not fetch — fetch has no upload progress event in any browser
